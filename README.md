@@ -6,11 +6,11 @@ A fast, lightweight, and modern Minecraft launcher built with Python and PyQt6, 
 
 ## Prerequisites
 
-Before running the launcher, make sure you have the following installed on your system:
+If your planning on running the launcher from the python file or from macOS, make sure you have the following installed on your system:
 
 - **Python 3.10 or newer** (Python 3.11 or 3.12 64-bit recommended).
-  - **Windows**: Make sure to check **"Add Python to PATH"** during installation.
-  - **macOS**: Install Python 3 via the official [Python.org macOS installer](https://www.python.org/downloads/macos/) or via Homebrew (`brew install python`).
+  - **Windows**: Install Python 3 via the [Microsoft store](https://apps.microsoft.com/detail/9ncvdn91xzqp?hl=en-GB&gl=GB) or the official [Python.org windows installer](https://www.python.org/ftp/python/3.12.7/python-3.12.7-amd64.exe). Make sure to check **"Add Python to PATH"** during installation.
+  - **macOS**: Install Python 3 via the official [Python.org macOS installer](https://www.python.org/ftp/python/3.12.7/python-3.12.7-macos11.pkg) or via Homebrew (`brew install python`).
 - **Operating System**:
   - **Windows**: Windows 10 or Windows 11 (64-bit).
   - **macOS**: macOS 11.0 Big Sur, Monterey 12, Ventura 13, Sonoma 14, Sequoia 15+ (Apple Silicon `arm64` and Intel `x86_64`).
@@ -19,7 +19,10 @@ Before running the launcher, make sure you have the following installed on your 
 
 ## Installation
 
-Download the latest version from the [Releases](https://github.com/cloudyhair6/PyMcLauncher/releases/latest) page, or download [`installer.py`](https://github.com/cloudyhair6/PyMcLauncher/releases/latest/download/installer.py) to set up the launcher automatically.
+ - For windows only:
+   - Download the latest version from the [Releases](https://github.com/cloudyhair6/PyMcLauncher/releases/latest) page, or download [`PyMcLauncher-Installer.exe`](https://github.com/cloudyhair6/PyMcLauncher/releases/latest/download/PyMcLauncher-Installer.exe) to set up the launcher automatically.
+ - For macOS or from the python file:
+   - Download the latest version from the [Releases](https://github.com/cloudyhair6/PyMcLauncher/releases/latest) page, or download [`installer.py`](https://github.com/cloudyhair6/PyMcLauncher/releases/latest/download/installer.py) to set up the launcher automatically.
 
 ---
 
@@ -100,4 +103,4 @@ python3 launcher.py
 
 ## Bug Reports & Contributing
 
-If you encounter any issues or bugs, please submit an issue on the [Issues Tracker](https://github.com/cloudyhair6/PyMcLauncher/issues/new).
+If you encounter any issues or bugs, please submit an issue on the [Issues Tab](https://github.com/cloudyhair6/PyMcLauncher/issues/new).
