@@ -36,7 +36,7 @@ USER_AGENT = "Python-Latest-Version-Detector"
 CONFIG_FILE = "launcher_config.json"
 LEGACY_UPDATER_CONFIG_FILE = "updater_config.json"
 DEFAULT_OPTION = "Minecraft Launcher for PC"
-DEFAULT_LAUNCHER_VERSION = "v3.1-pre03"
+DEFAULT_LAUNCHER_VERSION = "v3.1"
 
 
 def _get_install_dir():
@@ -847,27 +847,32 @@ def fetch_download_options(tag, release_info=None):
 
 
 def get_repo_tree(tag):
-    url = f"https://api.github.com/repos/{OWNER}/{REPO}/git/trees/{tag}?recursive=1"
-    content = download_raw_url(url)
-    if content:
-        try:
-            return json.loads(content.decode("utf-8")).get("tree", [])
-        except Exception:
-            pass
+    for ref in (tag, tag.lstrip("v") if tag.startswith("v") else f"v{tag}", "main"):
+        url = f"https://api.github.com/repos/{OWNER}/{REPO}/git/trees/{ref}?recursive=1"
+        content = download_raw_url(url)
+        if content:
+            try:
+                tree = json.loads(content.decode("utf-8")).get("tree", [])
+                if tree:
+                    return tree
+            except Exception:
+                pass
     return []
 
 
 def download_file_content(path, tag):
-    for ref in (tag, tag.lstrip("v") if tag.startswith("v") else f"v{tag}", "main"):
-        api_url = f"https://api.github.com/repos/{OWNER}/{REPO}/contents/{urllib.parse.quote(path)}?ref={ref}"
+    encoded_path = urllib.parse.quote(path)
+    refs = (tag, tag.lstrip("v") if tag.startswith("v") else f"v{tag}", "main")
+    for ref in refs:
+        api_url = f"https://api.github.com/repos/{OWNER}/{REPO}/contents/{encoded_path}?ref={ref}"
         content = download_raw_url(api_url, extra_headers={"Accept": "application/vnd.github.v3.raw"})
-        if content:
+        if content is not None:
             return content
 
-    for ref in (tag, tag.lstrip("v") if tag.startswith("v") else f"v{tag}"):
-        raw_url = f"https://raw.githubusercontent.com/{OWNER}/{REPO}/{ref}/{urllib.parse.quote(path)}"
+    for ref in refs:
+        raw_url = f"https://raw.githubusercontent.com/{OWNER}/{REPO}/{ref}/{encoded_path}"
         content = download_raw_url(raw_url)
-        if content:
+        if content is not None:
             return content
     return None
 
@@ -1314,16 +1319,21 @@ def resolve_release_assets(
                         matched_targets=[raw_target],
                     )
                     found_for_target = True
-                elif name_low.endswith(".zip") and name_low in (f"{clean_low}.zip", f"{base_low}.zip", f"{stem_low}.zip"):
-                    _add_asset(
-                        name,
-                        url,
-                        size=asset.get("size"),
-                        target_path=clean_target,
-                        extract_zip=True,
-                        matched_targets=[raw_target],
-                    )
-                    found_for_target = True
+                elif a_low_zip := name_low.endswith(".zip"):
+                    if name_low in (f"{clean_low}.zip", f"{base_low}.zip", f"{stem_low}.zip") or (
+                        base_low.endswith(".app") and ("mac" in name_low or "darwin" in name_low or ".app" in name_low) and stem_low in name_low
+                    ) or (
+                        base_low.endswith(".exe") and ("win" in name_low or ".exe" in name_low) and stem_low in name_low
+                    ):
+                        _add_asset(
+                            name,
+                            url,
+                            size=asset.get("size"),
+                            target_path=clean_target,
+                            extract_zip=True,
+                            matched_targets=[raw_target],
+                        )
+                        found_for_target = True
 
         if not found_for_target:
             unmatched_paths.append(raw_target)
@@ -1366,13 +1376,39 @@ def resolve_release_assets(
     return matched
 
 
-def _write_bytes_atomic(local_fp, data):
+def _write_bytes_atomic(local_fp, data, make_exec=False):
     parent = os.path.dirname(os.path.abspath(local_fp))
     os.makedirs(parent, exist_ok=True)
     tmp_fp = local_fp + ".tmp"
-    with open(tmp_fp, "wb") as f:
-        f.write(data)
-    os.replace(tmp_fp, local_fp)
+    last_err = None
+    for _attempt in range(10):
+        try:
+            with open(tmp_fp, "wb") as f:
+                f.write(data)
+            os.replace(tmp_fp, local_fp)
+            last_err = None
+            break
+        except PermissionError as e:
+            last_err = e
+            time.sleep(0.35)
+        except Exception as e:
+            last_err = e
+            break
+    if last_err is not None:
+        try:
+            with open(local_fp, "wb") as f:
+                f.write(data)
+        finally:
+            if os.path.exists(tmp_fp):
+                try:
+                    os.remove(tmp_fp)
+                except Exception:
+                    pass
+    if make_exec and os.name != "nt":
+        try:
+            os.chmod(local_fp, 0o755)
+        except Exception:
+            pass
 
 
 def _extract_zip_bytes(zip_bytes, install_dir, ignore_files=None, extract_prefix=""):
@@ -1676,6 +1712,33 @@ def _execute_install_plan(
     }
 
 
+def _find_system_python():
+    """Return a real system Python 3 executable path (never a frozen installer binary)."""
+    if not getattr(sys, "frozen", False):
+        py_exe = sys.executable
+        if py_exe.lower().endswith("pythonw.exe"):
+            cand = py_exe[:-len("pythonw.exe")] + "python.exe"
+            if os.path.exists(cand):
+                return cand
+        return py_exe
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    names = ("py", "python3", "python") if os.name == "nt" else ("python3", "python")
+    for name in names:
+        cand = shutil.which(name)
+        if not cand:
+            continue
+        cmd = [cand, "-3", "-c", "import sys; raise SystemExit(0 if sys.version_info[0]>=3 else 1)"] if name == "py" else [
+            cand, "-c", "import sys; raise SystemExit(0 if sys.version_info[0]>=3 else 1)"
+        ]
+        try:
+            res = subprocess.run(cmd, capture_output=True, timeout=2, creationflags=flags)
+            if res.returncode == 0:
+                return cand
+        except Exception:
+            pass
+    return None
+
+
 def _relaunch_installed_app(install_dir, relaunch_script=None, build_type=None, downloaded_assets=None):
     """Launch installed application (compiled binary or setup script / launcher.py)."""
     eff_build = normalize_build_type(build_type)
@@ -1687,21 +1750,25 @@ def _relaunch_installed_app(install_dir, relaunch_script=None, build_type=None, 
                 candidates.append(tp)
         plat = get_platform_key()
         if plat == "win":
-            candidates.append("PyMcLauncher.exe")
+            candidates.extend(["PyMcLauncher.exe", os.path.join("PyMcLauncher", "PyMcLauncher.exe")])
         elif plat == "macos":
             candidates.append("PyMcLauncher.app")
         else:
-            candidates.extend(["PyMcLauncher", "PyMcLauncher.AppImage"])
+            candidates.extend(["PyMcLauncher", "PyMcLauncher.AppImage", os.path.join("PyMcLauncher", "PyMcLauncher")])
 
         for rel_name in candidates:
-            full = os.path.join(install_dir, rel_name)
+            full = os.path.join(install_dir, rel_name.replace("/", os.sep))
             if os.path.exists(full):
                 if os.name == "nt":
-                    subprocess.Popen([full], cwd=install_dir, creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
+                    subprocess.Popen([full], cwd=os.path.dirname(full), creationflags=getattr(subprocess, "DETACHED_PROCESS", 0))
                 elif sys.platform == "darwin" and full.endswith(".app"):
                     subprocess.Popen(["open", full], cwd=install_dir, start_new_session=True)
                 else:
-                    subprocess.Popen([full], cwd=install_dir, start_new_session=True)
+                    try:
+                        os.chmod(full, 0o755)
+                    except Exception:
+                        pass
+                    subprocess.Popen([full], cwd=os.path.dirname(full), start_new_session=True)
                 return True
 
     target_relaunch = relaunch_script
@@ -1733,8 +1800,11 @@ def _relaunch_installed_app(install_dir, relaunch_script=None, build_type=None, 
                 return True
         launcher_py = os.path.join(install_dir, "launcher.py")
         if os.path.exists(launcher_py):
-            subprocess.Popen([sys.executable, launcher_py], cwd=install_dir, start_new_session=(os.name != "nt"))
-            return True
+            py_bin = _find_system_python()
+            if py_bin:
+                cmd = [py_bin, "-3", launcher_py] if Path(py_bin).stem.lower() == "py" else [py_bin, launcher_py]
+                subprocess.Popen(cmd, cwd=install_dir, start_new_session=(os.name != "nt"))
+                return True
     return False
 
 
@@ -1835,7 +1905,9 @@ def _run_qt_gui(QtModule):
 
     if not meta:
         err_msg = (
-            "Could not fetch release information from GitHub.\n\n"
+            "Could not fetch release information from GitHub.\n\nPlease check your internet connection and try again."
+            if getattr(sys, "frozen", False)
+            else "Could not fetch release information from GitHub.\n\n"
             "Please check your internet connection or run: '/Applications/Python 3.x/Install Certificates.command' on macOS."
         )
         print(f"[Error] {err_msg}", file=sys.stderr, flush=True)
@@ -2441,7 +2513,9 @@ def _run_tkinter_gui():
         res = _fetch_channel_metadata(init_channel)
         if not res:
             err = (
-                "Could not fetch latest release version from GitHub.\n\n"
+                "Could not fetch latest release version from GitHub.\n\nPlease check your internet connection and try again."
+                if getattr(sys, "frozen", False)
+                else "Could not fetch latest release version from GitHub.\n\n"
                 "Please check your internet connection or run the following in Terminal on macOS:\n"
                 "'/Applications/Python 3.x/Install Certificates.command'"
             )

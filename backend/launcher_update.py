@@ -27,7 +27,7 @@ import urllib.request
 from pathlib import Path
 
 try:
-    from PyQt6.QtCore import Qt, QThread, QTimer, QProcess, pyqtSignal
+    from PyQt6.QtCore import QObject, Qt, QThread, QTimer, QProcess, pyqtSignal
     from PyQt6.QtGui import QFont
     from PyQt6.QtWidgets import (
         QApplication, QComboBox, QDialog, QFormLayout, QGroupBox, QHBoxLayout,
@@ -37,7 +37,7 @@ try:
     HAS_PYQT6 = True
 except ImportError:
     HAS_PYQT6 = False
-    Qt = QTimer = QProcess = QFont = None
+    QObject = Qt = QTimer = QProcess = QFont = None
 
     class QThread:  # type: ignore[no-redef]
         pass
@@ -52,7 +52,7 @@ OWNER = "cloudyhair6"
 REPO = "PyMcLauncher"
 USER_AGENT = "Python-Latest-Version-Detector"
 DEFAULT_OPTION = "Minecraft Launcher for PC"
-DEFAULT_LAUNCHER_VERSION = "v3.1-pre03"
+DEFAULT_LAUNCHER_VERSION = "v3.1"
 
 
 def _resolve_root_dir() -> Path:
@@ -772,40 +772,54 @@ def fetch_releases(include_prereleases: bool = True, per_page: int = 50) -> list
 
 
 def get_release_for_tag(tag: str, releases: list[dict] | None = None) -> dict | None:
+    if not tag:
+        return None
     norm = normalize_version_tag(tag)
     if releases:
         for r in releases:
             if r.get("tag_name") == tag or normalize_version_tag(r.get("tag_name")) == norm:
                 return r
-    url = f"https://api.github.com/repos/{OWNER}/{REPO}/releases/tags/{urllib.parse.quote(str(tag), safe='')}"
-    content = download_raw_url(url, extra_headers={"Accept": "application/vnd.github+json"})
-    if content:
-        try:
-            r = json.loads(content.decode("utf-8"))
-            if isinstance(r, dict) and r.get("tag_name"):
-                return {
-                    "tag_name": str(r.get("tag_name")),
-                    "name": str(r.get("name") or r.get("tag_name")),
-                    "prerelease": bool(r.get("prerelease")),
-                    "published_at": str(r.get("published_at") or ""),
-                    "assets": [
-                        {
-                            "name": str(a.get("name") or ""),
-                            "browser_download_url": str(a.get("browser_download_url") or ""),
-                            "size": int(a.get("size") or 0),
-                        }
-                        for a in (r.get("assets") or [])
-                        if isinstance(a, dict) and a.get("name") and a.get("browser_download_url")
-                    ],
-                }
-        except Exception:
-            pass
+
+    candidates = [tag]
+    stripped = str(tag).lstrip("vV")
+    if stripped and stripped != tag:
+        candidates.append(stripped)
+    elif not str(tag).lower().startswith("v"):
+        candidates.append(f"v{tag}")
+
+    for cand in candidates:
+        url = f"https://api.github.com/repos/{OWNER}/{REPO}/releases/tags/{urllib.parse.quote(str(cand), safe='')}"
+        content = download_raw_url(url, extra_headers={"Accept": "application/vnd.github+json"})
+        if content:
+            try:
+                r = json.loads(content.decode("utf-8"))
+                if isinstance(r, dict) and r.get("tag_name"):
+                    return {
+                        "tag_name": str(r.get("tag_name")),
+                        "name": str(r.get("name") or r.get("tag_name")),
+                        "prerelease": bool(r.get("prerelease")),
+                        "published_at": str(r.get("published_at") or ""),
+                        "assets": [
+                            {
+                                "name": str(a.get("name") or ""),
+                                "browser_download_url": str(a.get("browser_download_url") or ""),
+                                "size": int(a.get("size") or 0),
+                            }
+                            for a in (r.get("assets") or [])
+                            if isinstance(a, dict) and a.get("name") and a.get("browser_download_url")
+                        ],
+                    }
+            except Exception:
+                pass
     return None
 
 
+def _looks_like_prerelease_tag(tag: str) -> bool:
+    return bool(re.search(r"[-._](pre|alpha|beta|rc|dev)\b", normalize_version_tag(tag)))
+
+
 def _is_tag_prerelease_name(tag: str) -> bool:
-    low = str(tag or "").lower()
-    return any(tok in low for tok in ("-pre", "pre", "-alpha", "-beta", "-rc", "test"))
+    return _looks_like_prerelease_tag(tag)
 
 
 def get_latest_version(channel: str | None = None, download_options: dict | None = None) -> str | None:
@@ -1510,10 +1524,12 @@ def _extract_zip_bytes(zip_bytes: bytes, install_dir: str, ignore_files=None, ex
 
 def perform_download_concurrently(files, tag, install_dir, progress_cb=None, assets=None, ignore_files=None):
     os.makedirs(install_dir, exist_ok=True)
+    file_list = list(files or [])
     asset_list = list(assets or [])
-    total = len(files) + len(asset_list)
+    total = len(file_list) + len(asset_list)
     completed = 0
     lock = threading.Lock()
+    errors: list[str] = []
 
     def task(fp):
         nonlocal completed
@@ -1523,8 +1539,13 @@ def perform_download_concurrently(files, tag, install_dir, progress_cb=None, ass
             if data is not None:
                 is_exec = fp.endswith((".command", ".sh", ".py")) or ".app/Contents/MacOS/" in fp
                 _write_bytes_atomic(local_fp, data, make_exec=is_exec)
+            else:
+                with lock:
+                    errors.append(f"Empty/missing file: {fp}")
         except Exception as e:
             print(f"Error downloading {fp}: {e}", file=sys.stderr, flush=True)
+            with lock:
+                errors.append(f"{fp}: {e}")
         finally:
             with lock:
                 completed += 1
@@ -1533,45 +1554,89 @@ def perform_download_concurrently(files, tag, install_dir, progress_cb=None, ass
 
     def asset_task(asset_info):
         nonlocal completed
-        name = asset_info["name"]
+        name = asset_info.get("name") or asset_info.get("target_path") or "release_asset"
         try:
             url = asset_info.get("browser_download_url") or asset_info.get("url")
-            data = download_raw_url(url, timeout=120)
-            if data is not None:
-                if asset_info.get("extract_zip"):
-                    _extract_zip_bytes(
-                        data,
-                        install_dir,
-                        ignore_files=ignore_files,
-                        extract_prefix=asset_info.get("extract_prefix", ""),
-                    )
-                else:
-                    rel_target = asset_info.get("target_rel") or asset_info.get("target_path") or name
-                    local_fp = Path(install_dir) / rel_target.replace("/", os.sep)
-                    is_exec = name.lower().endswith((".sh", ".command", ".py")) or (os.name != "nt" and "." not in name)
-                    _write_bytes_atomic(local_fp, data, make_exec=is_exec)
+            data = download_raw_url(url, extra_headers={"Accept": "application/octet-stream"}, timeout=120)
+            if not data:
+                raise RuntimeError(f"Failed to download release asset '{name}'")
+            if asset_info.get("extract_zip"):
+                _extract_zip_bytes(
+                    data,
+                    install_dir,
+                    ignore_files=ignore_files,
+                    extract_prefix=asset_info.get("extract_prefix", ""),
+                )
+            else:
+                rel_target = asset_info.get("target_rel") or asset_info.get("target_path") or name
+                local_fp = Path(install_dir) / rel_target.replace("/", os.sep)
+                is_exec = name.lower().endswith((".sh", ".command", ".py")) or (os.name != "nt" and "." not in name)
+                _write_bytes_atomic(local_fp, data, make_exec=is_exec)
         except Exception as e:
             print(f"Error downloading release asset {name}: {e}", file=sys.stderr, flush=True)
+            with lock:
+                errors.append(f"Asset {name}: {e}")
         finally:
             with lock:
                 completed += 1
                 if progress_cb:
                     progress_cb(completed, total, name)
 
+    if total == 0:
+        return
+
     with concurrent.futures.ThreadPoolExecutor(max_workers=10) as executor:
-        futures = [executor.submit(task, f) for f in files] + [executor.submit(asset_task, a) for a in asset_list]
+        futures = [executor.submit(task, f) for f in file_list] + [executor.submit(asset_task, a) for a in asset_list]
         concurrent.futures.wait(futures)
+
+    if (asset_list and any(err.startswith("Asset ") for err in errors)) or (total > 0 and len(errors) >= total):
+        raise RuntimeError("; ".join(errors))
+
+
+def _find_system_python() -> str | None:
+    """Locate a real system Python 3 interpreter (never returning a frozen binary or Windows Store stub)."""
+    if not getattr(sys, "frozen", False):
+        python_exe = sys.executable
+        if python_exe.lower().endswith("pythonw.exe"):
+            cand = python_exe[:-len("pythonw.exe")] + "python.exe"
+            if os.path.exists(cand):
+                return cand
+        return python_exe
+
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    names = ("py", "python3", "python") if os.name == "nt" else ("python3", "python")
+    for name in names:
+        cand = shutil.which(name)
+        if not cand:
+            continue
+        cmd = [cand, "-3", "-c", "import sys; raise SystemExit(0 if sys.version_info[0]>=3 else 1)"] if name == "py" else [
+            cand, "-c", "import sys; raise SystemExit(0 if sys.version_info[0]>=3 else 1)"
+        ]
+        try:
+            res = subprocess.run(cmd, capture_output=True, timeout=2, creationflags=flags)
+            if res.returncode == 0:
+                return cand
+        except Exception:
+            pass
+    return None
 
 
 def detect_relaunch_script(install_dir: Path | str | None = None, build_type: str | None = None) -> str | None:
     """Return the platform-appropriate relaunch binary or setup-start script filename if present."""
     base = Path(install_dir) if install_dir else ROOT_DIR
     bt = normalize_build_type(build_type if build_type is not None else load_config(base).get("build_type"))
-    if bt == "compiled":
-        if os.name == "nt" and (base / "PyMcLauncher.exe").exists():
-            return "PyMcLauncher.exe"
-        if sys.platform == "darwin" and (base / "PyMcLauncher.app").exists():
-            return "PyMcLauncher.app"
+    if bt != "source":
+        if os.name == "nt":
+            for rel in ("PyMcLauncher.exe", "PyMcLauncher/PyMcLauncher.exe"):
+                if (base / rel).exists():
+                    return rel
+        elif sys.platform == "darwin":
+            if (base / "PyMcLauncher.app").exists():
+                return "PyMcLauncher.app"
+        else:
+            for rel in ("PyMcLauncher", "PyMcLauncher.AppImage", "PyMcLauncher/PyMcLauncher"):
+                if (base / rel).exists():
+                    return rel
 
     if os.name == "nt":
         candidates = ("setup-start.bat",)
@@ -1590,35 +1655,44 @@ def _launch_relaunch_target(install_dir: str, relaunch_script: str | None = None
     candidate_dirs = [install_dir, os.path.dirname(install_dir), os.getcwd()]
     if relaunch_script:
         for cdir in candidate_dirs:
-            sp = os.path.join(cdir, relaunch_script)
+            sp = os.path.join(cdir, relaunch_script.replace("/", os.sep))
             if os.path.exists(sp):
-                if sp.lower().endswith(".exe"):
-                    subprocess.Popen([sp], cwd=cdir, creationflags=getattr(subprocess, "DETACHED_PROCESS", 0))
+                sp_low = sp.lower()
+                if sp_low.endswith(".exe"):
+                    subprocess.Popen([sp], cwd=os.path.dirname(sp), creationflags=getattr(subprocess, "DETACHED_PROCESS", 0))
                     return True
-                if sp.lower().endswith(".app") and sys.platform == "darwin":
+                if sp_low.endswith(".app") and sys.platform == "darwin":
                     subprocess.Popen(["open", sp], cwd=cdir, start_new_session=True)
                     return True
-                if os.name != "nt" and (sp.endswith(".command") or sp.endswith(".sh")):
+                if os.name != "nt" and not sp_low.endswith((".bat", ".py")):
                     try:
                         os.chmod(sp, 0o755)
                     except Exception:
                         pass
-                if os.name == "nt":
+                if os.name == "nt" and sp_low.endswith(".bat"):
                     subprocess.Popen(
                         ["cmd.exe", "/c", sp],
                         cwd=cdir,
                         creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0),
                     )
-                elif sys.platform == "darwin":
+                    return True
+                if sys.platform == "darwin" and sp_low.endswith((".command", ".sh")):
                     subprocess.Popen(["open", sp], cwd=cdir, start_new_session=True)
-                else:
+                    return True
+                if sp_low.endswith(".sh"):
                     subprocess.Popen(["bash", sp], cwd=cdir, start_new_session=True)
-                return True
+                    return True
+                if os.name != "nt":
+                    subprocess.Popen([sp], cwd=os.path.dirname(sp), start_new_session=True)
+                    return True
 
     launcher_py = os.path.join(install_dir, "launcher.py")
     if os.path.exists(launcher_py):
-        subprocess.Popen([sys.executable, launcher_py], cwd=install_dir, start_new_session=(os.name != "nt"))
-        return True
+        py_bin = _find_system_python()
+        if py_bin:
+            cmd = [py_bin, "-3", launcher_py] if Path(py_bin).stem.lower() == "py" else [py_bin, launcher_py]
+            subprocess.Popen(cmd, cwd=install_dir, start_new_session=(os.name != "nt"))
+            return True
     return False
 
 
@@ -1628,6 +1702,7 @@ def run_update_check(
     target_version: str | None = None,
     channel: str | None = None,
     build_type: str | None = None,
+    relaunch: bool = True,
 ):
     """Download an update or downgrade (from GitHub Release Assets or Repo Tree) without requiring installer.py."""
     ensure_system_certificates()
@@ -1726,7 +1801,12 @@ def run_update_check(
         )
         return False
 
-    perform_download_concurrently(files, ver, install_dir, assets=assets, ignore_files=ignore_files)
+    try:
+        perform_download_concurrently(files, ver, install_dir, assets=assets, ignore_files=ignore_files)
+    except Exception as e:
+        print(f"[Error] Update download failed for {ver}: {e}", file=sys.stderr, flush=True)
+        return False
+
     save_updater_config(
         {
             "current_version": ver,
@@ -1750,8 +1830,9 @@ def run_update_check(
         except Exception:
             pass
 
-    target_script = relaunch_script or detect_relaunch_script(install_dir, build_type=eff_build_type)
-    _launch_relaunch_target(install_dir, target_script)
+    if relaunch:
+        target_script = relaunch_script or detect_relaunch_script(install_dir, build_type=eff_build_type)
+        _launch_relaunch_target(install_dir, target_script)
     return True
 
 
@@ -2099,8 +2180,16 @@ class UpdaterSettingsDialog(QDialog):
         idx_b = self.build_combo.findData(self._build_type)
         if idx_b >= 0:
             self.build_combo.setCurrentIndex(idx_b)
+        self.build_combo.currentIndexChanged.connect(lambda _i: self._update_build_warning())
         form.addRow("Build / Format:", self.build_combo)
+
+        self.build_warning_lbl = QLabel("")
+        self.build_warning_lbl.setWordWrap(True)
+        self.build_warning_lbl.setStyleSheet("color: #cc8800; font-size: 11px;")
+        self.build_warning_lbl.setVisible(False)
+        form.addRow("", self.build_warning_lbl)
         v.addWidget(prefs_box)
+        self._update_build_warning()
 
         ver_box = QGroupBox("Install Specific Version / Downgrade")
         vb = QVBoxLayout(ver_box)
@@ -2175,13 +2264,42 @@ class UpdaterSettingsDialog(QDialog):
 
         self.install_sel_btn.setEnabled(True)
 
+    def _update_build_warning(self):
+        bt = str(self.build_combo.currentData() or "").lower()
+        if getattr(sys, "frozen", False) and bt == "source" and not _find_system_python():
+            self.build_warning_lbl.setText(
+                "Note: Python 3 was not detected on this computer. Source Code builds require Python 3; "
+                "stay on Compiled Application unless you install Python 3."
+            )
+            self.build_warning_lbl.setVisible(True)
+        else:
+            self.build_warning_lbl.setVisible(False)
+
+    def _confirm_source_without_python(self) -> bool:
+        if getattr(sys, "frozen", False) and str(self.build_combo.currentData() or "").lower() == "source" and not _find_system_python():
+            ans = QMessageBox.warning(
+                self,
+                "Python Not Detected",
+                "Python 3 does not appear to be installed on this computer.\n\n"
+                "Switching from Compiled Application to Source Code requires Python 3 to run the launcher.\n"
+                "Continue with Source Code anyway?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            return ans == QMessageBox.StandardButton.Yes
+        return True
+
     def _on_save_prefs(self):
+        if not self._confirm_source_without_python():
+            return
         self._action_requested = "save"
         self.accept()
 
     def _on_install_selected(self):
         ver = self.version_combo.currentData()
         if not ver:
+            return
+        if not self._confirm_source_without_python():
             return
         self._chosen_target_version = str(ver)
         self._action_requested = "install"
@@ -2333,7 +2451,11 @@ class UpdateController:
         self.apply_theme(False)
 
         # Trigger background checks shortly after GUI is displayed
-        QTimer.singleShot(1000, self._startup)
+        parent_obj = launcher if (QObject is not None and isinstance(launcher, QObject)) else None
+        self._startup_timer = QTimer(parent_obj)
+        self._startup_timer.setSingleShot(True)
+        self._startup_timer.timeout.connect(self._startup)
+        self._startup_timer.start(1000)
 
     def apply_theme(self, is_dark: bool):
         self._is_dark = bool(is_dark)
@@ -2351,6 +2473,28 @@ class UpdateController:
         self._show_pending_changelog()
         self._check_version()
         self._check_requirements()
+
+    def cleanup(self):
+        """Disconnect and stop/wait for background updater threads during window shutdown."""
+        t_st = getattr(self, "_startup_timer", None)
+        if t_st is not None:
+            try:
+                t_st.stop()
+            except Exception:
+                pass
+        for attr in ("_vthread", "_rthread"):
+            t = getattr(self, attr, None)
+            if t is not None:
+                try:
+                    t.result.disconnect()
+                except Exception:
+                    pass
+                try:
+                    if t.isRunning():
+                        t.quit()
+                        t.wait(2000)
+                except Exception:
+                    pass
 
     def _show_pending_changelog(self):
         if not PENDING_PATH.exists():
@@ -2482,36 +2626,70 @@ class UpdateController:
             if relaunch:
                 common_flags.extend(["--relaunch", relaunch])
 
-            if getattr(sys, "frozen", False):
+            is_frozen = getattr(sys, "frozen", False)
+            if is_frozen:
                 import tempfile
                 exe_path = Path(sys.executable).resolve()
-                temp_updater = Path(tempfile.gettempdir()) / f"pymclauncher_updater_{os.getpid()}{exe_path.suffix}"
-                shutil.copy2(exe_path, temp_updater)
-                if os.name != "nt":
-                    try:
-                        os.chmod(temp_updater, 0o755)
-                    except Exception:
-                        pass
-                cmd = [
-                    str(temp_updater),
-                    "--internal-update",
-                    "--parent-pid",
-                    str(os.getpid()),
-                    "--self-cleanup",
-                    *common_flags,
-                ]
+                app_bundle = next((p for p in exe_path.parents if sys.platform == "darwin" and p.suffix == ".app"), None)
+                is_onedir = (exe_path.parent / "_internal").is_dir()
+
+                if app_bundle is not None:
+                    stage_dir = Path(tempfile.mkdtemp(prefix="pymclauncher_upd_"))
+                    staged_app = stage_dir / app_bundle.name
+                    shutil.copytree(app_bundle, staged_app, symlinks=True)
+                    rel_exe = exe_path.relative_to(app_bundle)
+                    temp_bin = staged_app / rel_exe
+                    cmd = [
+                        str(temp_bin),
+                        "--internal-update",
+                        "--parent-pid",
+                        str(os.getpid()),
+                        "--cleanup-dir",
+                        str(stage_dir),
+                        *common_flags,
+                    ]
+                elif is_onedir:
+                    stage_dir = Path(tempfile.mkdtemp(prefix="pymclauncher_upd_"))
+                    staged_dir = stage_dir / exe_path.parent.name
+                    shutil.copytree(exe_path.parent, staged_dir, symlinks=(os.name != "nt"))
+                    temp_bin = staged_dir / exe_path.name
+                    cmd = [
+                        str(temp_bin),
+                        "--internal-update",
+                        "--parent-pid",
+                        str(os.getpid()),
+                        "--cleanup-dir",
+                        str(stage_dir),
+                        *common_flags,
+                    ]
+                else:
+                    temp_updater = Path(tempfile.gettempdir()) / f"pymclauncher_updater_{os.getpid()}{exe_path.suffix}"
+                    shutil.copy2(exe_path, temp_updater)
+                    if os.name != "nt":
+                        try:
+                            os.chmod(temp_updater, 0o755)
+                        except Exception:
+                            pass
+                    cmd = [
+                        str(temp_updater),
+                        "--internal-update",
+                        "--parent-pid",
+                        str(os.getpid()),
+                        "--self-cleanup",
+                        *common_flags,
+                    ]
             else:
-                python_exe = sys.executable
-                if python_exe.lower().endswith("pythonw.exe"):
-                    cand = python_exe[:-len("pythonw.exe")] + "python.exe"
-                    if os.path.exists(cand):
-                        python_exe = cand
+                python_exe = _find_system_python() or sys.executable
                 updater_script = str(Path(__file__).resolve())
                 cmd = [python_exe, updater_script, *common_flags]
 
             popen_kwargs = {"cwd": str(ROOT_DIR)}
             if os.name == "nt":
-                popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
+                popen_kwargs["creationflags"] = (
+                    getattr(subprocess, "DETACHED_PROCESS", 0)
+                    if is_frozen
+                    else getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
+                )
             else:
                 popen_kwargs["start_new_session"] = True
             subprocess.Popen(cmd, **popen_kwargs)
@@ -2522,7 +2700,7 @@ class UpdateController:
         QApplication.quit()
 
 
-def _wait_for_pid_exit(pid: int, timeout_s: float = 8.0):
+def _wait_for_pid_exit(pid: int, timeout_s: float = 20.0):
     import time
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
@@ -2546,19 +2724,21 @@ def _wait_for_pid_exit(pid: int, timeout_s: float = 8.0):
             time.sleep(0.15)
 
 
-def _schedule_temp_binary_cleanup(bin_path: str):
+def _schedule_temp_cleanup(target_path: str, is_dir: bool = False):
     try:
-        target = os.path.abspath(bin_path)
+        target = os.path.abspath(target_path)
         if os.name == "nt":
             flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            del_cmd = f'rd /s /q "{target}"' if is_dir else f'del /f /q "{target}"'
             subprocess.Popen(
-                f'cmd.exe /c timeout /t 2 >nul & del /f /q "{target}"',
+                f"cmd.exe /c timeout /t 2 >nul & {del_cmd}",
                 shell=True,
                 creationflags=flags,
             )
         else:
+            rm_flag = "-rf" if is_dir else "-f"
             subprocess.Popen(
-                f'sleep 2 && rm -f "{target}"',
+                f'sleep 2 && rm {rm_flag} "{target}"',
                 shell=True,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -2566,6 +2746,10 @@ def _schedule_temp_binary_cleanup(bin_path: str):
             )
     except Exception:
         pass
+
+
+def _schedule_temp_binary_cleanup(bin_path: str):
+    _schedule_temp_cleanup(bin_path, is_dir=False)
 
 
 def run_cli(argv: list[str] | None = None):
@@ -2593,9 +2777,11 @@ Examples:
     parser.add_argument("--build-type", type=str, default=None, help="Build format: source or compiled")
     parser.add_argument("--target-version", type=str, default=None, help="Specific release tag to install/downgrade to")
     parser.add_argument("--relaunch", type=str, default=None, help="Script to relaunch after updating")
+    parser.add_argument("--no-relaunch", action="store_true", help="Do not launch application after updating")
     parser.add_argument("--install-dir", type=str, default=None, help="Target installation directory")
     parser.add_argument("--parent-pid", type=int, default=None, help=argparse.SUPPRESS)
     parser.add_argument("--self-cleanup", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--cleanup-dir", type=str, default=None, help=argparse.SUPPRESS)
 
     raw_args = list(sys.argv[1:] if argv is None else argv)
     if not raw_args:
@@ -2616,6 +2802,7 @@ Examples:
                 target_version=args.target_version,
                 channel=args.channel,
                 build_type=args.build_type,
+                relaunch=not args.no_relaunch,
             )
             exit_code = 0 if ok is not False else 1
         elif args.version:
@@ -2654,8 +2841,23 @@ Examples:
             else:
                 print("[Info] Could not query remote release tag.")
     finally:
-        if args.self_cleanup and getattr(sys, "frozen", False):
-            _schedule_temp_binary_cleanup(sys.executable)
+        if getattr(sys, "frozen", False):
+            if args.cleanup_dir:
+                _schedule_temp_cleanup(args.cleanup_dir, is_dir=True)
+            elif args.self_cleanup:
+                _schedule_temp_cleanup(sys.executable, is_dir=False)
+
+    if exit_code != 0 and getattr(sys, "frozen", False) and HAS_PYQT6 and "--internal-update" in raw_args:
+        try:
+            app = QApplication.instance() or QApplication(sys.argv[:1])
+            QMessageBox.critical(
+                None,
+                "Update Failed",
+                f"Failed to install update {args.target_version or ''}.\n"
+                "Please check your internet connection or try again later.",
+            )
+        except Exception:
+            pass
     return exit_code
 
 

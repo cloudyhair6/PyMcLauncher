@@ -138,7 +138,11 @@ def load_auth_config() -> Optional[Dict]:
     """Load authentication config from file"""
     config_path = Path('auth_config.json')
     if not config_path.exists():
-        return None
+        root_cand = utils.ROOT_DIR / 'auth_config.json'
+        if root_cand.exists():
+            config_path = root_cand
+        else:
+            return None
     
     try:
         with open(config_path, 'r') as f:
@@ -958,10 +962,12 @@ Examples:
         executor.variables['clientid'] = args.clientId
 
     if args.dev:
-        # Use dev bypass script to create auth_config.json if not present
-        if not Path('auth_config.json').exists():
-            logger.info('[INFO] Creating development auth config using auth_dev_bypass.py')
-            subprocess.run([sys.executable, 'auth_dev_bypass.py', '--auto'])
+        # Use dev bypass script to create auth_config.json if not present (source mode only)
+        if not Path('auth_config.json').exists() and not getattr(sys, 'frozen', False):
+            dev_script = utils.ROOT_DIR / 'auth_dev_bypass.py'
+            if dev_script.exists() or Path('auth_dev_bypass.py').exists():
+                logger.info('[INFO] Creating development auth config using auth_dev_bypass.py')
+                subprocess.run([sys.executable, str(dev_script if dev_script.exists() else 'auth_dev_bypass.py'), '--auto'])
 
     logger.info(f"[INFO] Preparing to launch Minecraft {args.version}...")
 

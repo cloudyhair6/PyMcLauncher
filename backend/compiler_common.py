@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -226,6 +227,41 @@ def ensure_build_dependencies(force_install: bool = False, log_cb=None):
             [sys.executable, "-m", "pip", "install", "--prefer-binary", "-r", str(req_file)],
             check=True,
         )
+
+
+def prepare_pyinstaller_work_dir(target_name: str, clean: bool = True) -> tuple[Path, Path]:
+    """Return `(spec_dir, work_dir)` in system temp, wiping cached work artifacts when `clean` is True."""
+    safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(target_name or "build")).strip("._") or "build"
+    base_dir = Path(tempfile.gettempdir()) / "PyMcLauncher_pyinstaller_build" / safe_name
+    base_dir.mkdir(parents=True, exist_ok=True)
+    work_dir = base_dir / "work"
+    spec_dir = base_dir
+
+    if clean:
+        for stale in list(base_dir.glob("*.spec")) + list(base_dir.glob("*_version_info.txt")):
+            try:
+                stale.unlink()
+            except OSError:
+                pass
+        for old_work in list(base_dir.glob("work*")):
+            try:
+                if old_work.is_dir():
+                    shutil.rmtree(old_work, ignore_errors=True)
+                else:
+                    old_work.unlink()
+            except OSError:
+                pass
+        if work_dir.exists():
+            work_dir = base_dir / f"work_{os.getpid()}"
+        # Verify spec_dir is writable in case a lingering handle locked a previous .spec
+        probe_spec = spec_dir / (
+            "PyMcLauncher.spec" if safe_name == "launcher" else "PyMcLauncher-Installer.spec"
+        )
+        if probe_spec.exists():
+            spec_dir = Path(tempfile.mkdtemp(prefix=f"PyMcLauncher_{safe_name}_", dir=str(base_dir.parent)))
+
+    work_dir.mkdir(parents=True, exist_ok=True)
+    return spec_dir, work_dir
 
 
 def prepare_icon(work_dir: Path) -> str | None:

@@ -2,6 +2,7 @@
 
 import base64
 from contextlib import contextmanager
+import hashlib
 import json
 import os
 import platform
@@ -90,7 +91,7 @@ def get_download_dir():
         return _custom_download_dir
     return DOWNLOAD_DIR
 
-LINKABLE_GAME_SUBFOLDERS = ("saves", "resourcepacks", "shaderpacks", "screenshots")
+LINKABLE_GAME_SUBFOLDERS = ("saves", "mods", "resourcepacks", "shaderpacks", "screenshots", "source")
 _PROFILE_TLS = threading.local()
 
 
@@ -877,6 +878,21 @@ def delete_version_files(version_id, log_callback=None, progress_callback=None):
         for _, p in targets:
             if not p.exists():
                 log(f"Deleted: {p}")
+        if ok:
+            try:
+                cfg = load_launcher_config()
+                active_p = _get_effective_profile_name() or cfg.get("active_profile", "Default")
+                prof_entry = (cfg.get("profiles") or {}).get(active_p)
+                if isinstance(prof_entry, dict) and isinstance(prof_entry.get("downloaded_latest_configs"), list):
+                    kept = [
+                        c for c in prof_entry["downloaded_latest_configs"]
+                        if isinstance(c, dict) and str(c.get("resolved_version") or "") != str(version_id)
+                    ]
+                    if len(kept) != len(prof_entry["downloaded_latest_configs"]):
+                        prof_entry["downloaded_latest_configs"] = kept
+                        save_launcher_config(cfg)
+            except Exception:
+                pass
         return ok
     except Exception as e:
         log(f"Error deleting version files for {version_id}: {e}")
@@ -962,7 +978,20 @@ def delete_all_downloads(progress_callback=None, log_callback=None):
             ("java", get_dir("java")),
             ("resources", get_dir("base") / "resources")
         ]
-        return _index_and_delete_targets(targets, progress_callback=progress_callback, log_callback=log_callback)
+        ok = _index_and_delete_targets(targets, progress_callback=progress_callback, log_callback=log_callback)
+        if ok:
+            try:
+                cfg = load_launcher_config()
+                changed = False
+                for p_entry in (cfg.get("profiles") or {}).values():
+                    if isinstance(p_entry, dict) and p_entry.get("downloaded_latest_configs"):
+                        p_entry["downloaded_latest_configs"] = []
+                        changed = True
+                if changed:
+                    save_launcher_config(cfg)
+            except Exception:
+                pass
+        return ok
     except Exception:
         return False
 
@@ -1844,36 +1873,93 @@ def get_applications_dir() -> Path:
         return user_apps
 
 
-def create_windows_shortcut(
+_WIN_SHELL_CS = "\n".join([
+    "using System;",
+    "using System.Runtime.InteropServices;",
+    "using System.Runtime.InteropServices.ComTypes;",
+    "public static class PyMcShellHelper {",
+    '    [DllImport("shell32.dll")]',
+    "    public static extern void SHChangeNotify(int wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2);",
+    '    [ComImport, Guid("00021401-0000-0000-C000-000000000046")]',
+    "    private class CShellLink {}",
+    '    [ComImport, InterfaceType(ComInterfaceType.InterfaceIsIUnknown), Guid("886d8eeb-8cf2-4446-8d02-cdba1dbdcf99")]',
+    "    private interface IPropertyStore {",
+    "        int GetCount(out uint cProps);",
+    "        int GetAt(uint iProp, out PROPERTYKEY pkey);",
+    "        int GetValue(ref PROPERTYKEY key, out PROPVARIANT pv);",
+    "        int SetValue(ref PROPERTYKEY key, ref PROPVARIANT pv);",
+    "        int Commit();",
+    "    }",
+    "    [StructLayout(LayoutKind.Sequential, Pack = 4)]",
+    "    private struct PROPERTYKEY { public Guid fmtid; public uint pid; }",
+    "    [StructLayout(LayoutKind.Explicit)]",
+    "    private struct PROPVARIANT { [FieldOffset(0)] public ushort vt; [FieldOffset(8)] public IntPtr pwszVal; }",
+    '    [DllImport("ole32.dll")]',
+    "    private static extern int PropVariantClear(ref PROPVARIANT pvar);",
+    "    public static void SetAppIdAndNotify(string lnkPath, string parentDir, string appId) {",
+    "        if (!string.IsNullOrEmpty(appId)) {",
+    "            var sl = new CShellLink();",
+    "            var pf = (IPersistFile)sl;",
+    "            pf.Load(lnkPath, 2);",
+    "            var ps = (IPropertyStore)sl;",
+    '            var pk = new PROPERTYKEY { fmtid = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"), pid = 5 };',
+    "            var pv = new PROPVARIANT { vt = 31, pwszVal = Marshal.StringToCoTaskMemUni(appId) };",
+    "            try { ps.SetValue(ref pk, ref pv); ps.Commit(); pf.Save(lnkPath, true); } finally { PropVariantClear(ref pv); }",
+    "        }",
+    "        IntPtr pLnk = Marshal.StringToCoTaskMemUni(lnkPath);",
+    "        IntPtr pDir = Marshal.StringToCoTaskMemUni(parentDir);",
+    "        try {",
+    "            SHChangeNotify(0x00000002, 0x0005, pLnk, IntPtr.Zero);",
+    "            SHChangeNotify(0x00001000, 0x1005, pDir, IntPtr.Zero);",
+    "        } finally { Marshal.FreeCoTaskMem(pLnk); Marshal.FreeCoTaskMem(pDir); }",
+    "    }",
+    "}",
+])
+
+
+def create_windows_shortcut_detailed(
     lnk_path: Path,
     target_exe: str,
     arguments: str,
     working_dir: str,
     icon_path: str = None,
     description: str = "",
-    pin_to_start: bool = False
-) -> tuple:
+    pin_to_start: bool = False,
+    app_user_model_id: str = None,
+) -> tuple[bool, str, bool]:
     """
-    Create a Windows .lnk shortcut using WScript.Shell COM object via PowerShell
-    and optionally invoke the 'Pin to Start' shell verb.
-    Returns (success: bool, message: str).
+    Create a Windows .lnk shortcut via WScript.Shell COM, stamp a unique System.AppUserModel.ID
+    via IPropertyStore, notify Windows Explorer (SHChangeNotify), and optionally try pinning to Start.
+    Returns (success: bool, message: str, pinned_automatically: bool).
     """
-    import subprocess
-    import base64
     try:
         lnk_path = Path(lnk_path).resolve()
         lnk_path.parent.mkdir(parents=True, exist_ok=True)
+
+        icon_loc = ""
+        if icon_path:
+            icon_loc = str(icon_path)
+            if "," not in Path(icon_loc).name:
+                icon_loc += ",0"
+
+        aumid = (app_user_model_id or "").strip()
+        if not aumid:
+            digest = hashlib.sha1(f"{lnk_path.name}|{arguments}".encode("utf-8", errors="ignore")).hexdigest()[:12]
+            aumid = f"cloudyhair6.pymclauncher.sc.{digest}"
+
+        cs_b64 = base64.b64encode(_WIN_SHELL_CS.encode("utf-8")).decode("ascii")
 
         env = os.environ.copy()
         env["SC_LNK_PATH"] = str(lnk_path)
         env["SC_TARGET"] = str(target_exe)
         env["SC_ARGS"] = str(arguments)
         env["SC_WORKDIR"] = str(working_dir)
-        env["SC_ICON"] = str(icon_path) if icon_path else ""
+        env["SC_ICON"] = icon_loc
         env["SC_DESC"] = str(description)
         env["SC_PIN"] = "1" if pin_to_start else "0"
         env["SC_PARENT"] = str(lnk_path.parent)
         env["SC_NAME"] = str(lnk_path.name)
+        env["SC_AUMID"] = aumid
 
         ps_script = (
             "$ws = New-Object -ComObject WScript.Shell\n"
@@ -1884,43 +1970,85 @@ def create_windows_shortcut(
             "if ($env:SC_ICON) { $s.IconLocation = $env:SC_ICON }\n"
             "if ($env:SC_DESC) { $s.Description = $env:SC_DESC }\n"
             "$s.Save()\n"
+            "try {\n"
+            f"  $cs = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{cs_b64}'))\n"
+            "  Add-Type -TypeDefinition $cs -ErrorAction Stop\n"
+            "  [PyMcShellHelper]::SetAppIdAndNotify($env:SC_LNK_PATH, $env:SC_PARENT, $env:SC_AUMID)\n"
+            "} catch {}\n"
+            "$pinOk = '0'\n"
             "if ($env:SC_PIN -eq '1') {\n"
             "  try {\n"
+            "    Start-Sleep -Milliseconds 250\n"
             "    $sh = New-Object -ComObject Shell.Application\n"
             "    $folder = $sh.Namespace($env:SC_PARENT)\n"
             "    if ($folder) {\n"
             "      $item = $folder.ParseName($env:SC_NAME)\n"
             "      if ($item) {\n"
             "        $verb = $item.Verbs() | Where-Object { $_.Name -and ($_.Name.Replace('&','') -match 'Pin to Start') } | Select-Object -First 1\n"
-            "        if ($verb) { $verb.DoIt() }\n"
+            "        if ($verb) {\n"
+            "          $verb.DoIt()\n"
+            "        } else {\n"
+            "          try { $item.InvokeVerb('pintostartscreen') } catch {}\n"
+            "        }\n"
+            "        Start-Sleep -Milliseconds 650\n"
+            "        $folder2 = $sh.Namespace($env:SC_PARENT)\n"
+            "        $item2 = if ($folder2) { $folder2.ParseName($env:SC_NAME) } else { $null }\n"
+            "        if ($item2) {\n"
+            "          $unpin = $item2.Verbs() | Where-Object { $_.Name -and ($_.Name.Replace('&','') -match 'Unpin from Start') } | Select-Object -First 1\n"
+            "          if ($unpin) { $pinOk = '1' }\n"
+            "        }\n"
             "      }\n"
             "    }\n"
             "  } catch {}\n"
             "}\n"
+            "Write-Output \"PYMC_PIN_RESULT=$pinOk\"\n"
         )
 
         encoded_cmd = base64.b64encode(ps_script.encode("utf-16le")).decode("ascii")
 
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
         res = subprocess.run(
-            ["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded_cmd],
+            ["powershell", "-NoProfile", "-NonInteractive", "-STA", "-EncodedCommand", encoded_cmd],
             env=env,
             capture_output=True,
             text=True,
-            timeout=15,
+            timeout=25,
             creationflags=creationflags
         )
+        pinned_ok = "PYMC_PIN_RESULT=1" in (res.stdout or "")
         if lnk_path.exists():
-            return True, str(lnk_path)
+            return True, str(lnk_path), pinned_ok
         err = res.stderr.strip()
         if "_x000D__x000A_" in err:
             import re
             clean = re.sub(r'<[^>]+>', ' ', err)
             clean = clean.replace("_x000D__x000A_", "\n").strip()
             err = clean or err
-        return False, (err or f"PowerShell exited with code {res.returncode}")
+        return False, (err or f"PowerShell exited with code {res.returncode}"), False
     except Exception as e:
-        return False, str(e)
+        return False, str(e), False
+
+
+def create_windows_shortcut(
+    lnk_path: Path,
+    target_exe: str,
+    arguments: str,
+    working_dir: str,
+    icon_path: str = None,
+    description: str = "",
+    pin_to_start: bool = False
+) -> tuple:
+    """Create a Windows .lnk shortcut and optionally attempt Start Menu pinning. Returns (success, message)."""
+    ok, msg, _pinned = create_windows_shortcut_detailed(
+        lnk_path=lnk_path,
+        target_exe=target_exe,
+        arguments=arguments,
+        working_dir=working_dir,
+        icon_path=icon_path,
+        description=description,
+        pin_to_start=pin_to_start,
+    )
+    return ok, msg
 
 
 def create_macos_shortcut(
@@ -1957,10 +2085,18 @@ def create_macos_shortcut(
             launcher_script = macos_dir / "launcher"
             safe_name = re.sub(r'[^A-Za-z0-9_.-]', '', name) or "PyMcLauncher"
 
+            arg_str = str(arguments or "").strip()
+            exe_name_low = Path(str(target_exe)).name.lower()
+            looks_like_python = exe_name_low.startswith("python") and not getattr(sys, "frozen", False)
+            if looks_like_python and "launcher.py" not in arg_str:
+                exec_line = f'exec "{target_exe}" launcher.py {arg_str}\n'
+            else:
+                exec_line = f'exec "{target_exe}" {arg_str}\n' if arg_str else f'exec "{target_exe}"\n'
+
             script_content = (
                 "#!/bin/bash\n"
                 f'cd "{working_dir}"\n'
-                f'exec "{target_exe}" launcher.py {arguments}\n'
+                f'{exec_line}'
             )
             launcher_script.write_text(script_content, encoding="utf-8")
             os.chmod(launcher_script, 0o755)
@@ -2005,10 +2141,17 @@ def create_macos_shortcut(
             return True, str(dest_path)
         else:
             # Create a standard executable .command script
+            arg_str = str(arguments or "").strip()
+            exe_name_low = Path(str(target_exe)).name.lower()
+            looks_like_python = exe_name_low.startswith("python") and not getattr(sys, "frozen", False)
+            if looks_like_python and "launcher.py" not in arg_str:
+                exec_line = f'exec "{target_exe}" launcher.py {arg_str}\n'
+            else:
+                exec_line = f'exec "{target_exe}" {arg_str}\n' if arg_str else f'exec "{target_exe}"\n'
             script_content = (
                 "#!/bin/bash\n"
                 f'cd "{working_dir}"\n'
-                f'exec "{target_exe}" launcher.py {arguments}\n'
+                f'{exec_line}'
             )
             dest_path.write_text(script_content, encoding="utf-8")
             os.chmod(dest_path, 0o755)
@@ -2439,6 +2582,7 @@ def build_profile_dirs(
     profile_name: str,
     base_dir: str = None,
     isolate_versions: bool = False,
+    single_version_only: bool = False,
     link_saves_mode: str = "isolated",
     link_saves_profile: str = None,
     custom_saves_dir: str = None,
@@ -2453,9 +2597,13 @@ def build_profile_dirs(
     else:
         base_str = f"minecraft_downloads/profiles/{slug}"
 
+    if single_version_only:
+        isolate_versions = True
+
     shared_root = "minecraft_downloads"
+    base_clean = base_str.rstrip('/')
     if isolate_versions:
-        ver_str = f"{base_str.rstrip('/')}/versions"
+        ver_str = f"{base_clean}/versions"
     else:
         ver_str = f"{shared_root}/versions"
 
@@ -2463,10 +2611,10 @@ def build_profile_dirs(
         saves_str = str(custom_saves_dir).replace('\\', '/')
     elif link_saves_mode == "profile" and link_saves_profile:
         # Fallback path string if target removed later; live resolution follows saves_link_profile
-        saves_str = f"{base_str.rstrip('/')}/saves"
+        saves_str = f"{base_clean}/saves"
     else:
         link_saves_mode = "isolated"
-        saves_str = f"{base_str.rstrip('/')}/saves"
+        saves_str = f"{base_clean}/saves"
 
     entry = {
         "base": base_str,
@@ -2474,10 +2622,16 @@ def build_profile_dirs(
         "libraries": f"{shared_root}/libraries",
         "versions": ver_str,
         "java": f"{shared_root}/java",
-        "saves": saves_str,
         "indexes": f"{shared_root}/indexes",
-        "source": f"{shared_root}/source",
+        # Per-profile folders are separate by default
+        "saves": saves_str,
+        "mods": f"{base_clean}/mods",
+        "resourcepacks": f"{base_clean}/resourcepacks",
+        "shaderpacks": f"{base_clean}/shaderpacks",
+        "screenshots": f"{base_clean}/screenshots",
+        "source": f"{base_clean}/source",
         "isolate_versions": bool(isolate_versions),
+        "single_version_only": bool(single_version_only),
         "saves_link_mode": link_saves_mode,
     }
     if link_saves_profile:
@@ -2863,6 +3017,40 @@ def analyze_import_directory(source_dir: Path) -> dict:
             except Exception:
                 pass
 
+        mr_prof = base_meta / "profile.json"
+        if mr_prof.is_file() and not detected_mc:
+            try:
+                mp = json.loads(mr_prof.read_text(encoding="utf-8", errors="ignore"))
+                meta = mp.get("metadata") if isinstance(mp.get("metadata"), dict) else mp
+                if meta.get("name"):
+                    suggested_name = str(meta["name"]).strip()
+                if meta.get("game_version"):
+                    detected_mc = str(meta["game_version"]).strip()
+                ldr_val = str(meta.get("loader") or "").lower()
+                for cand in ("neoforge", "fabric", "quilt", "forge"):
+                    if cand in ldr_val:
+                        detected_loader = cand
+                        break
+            except Exception:
+                pass
+
+        cf_inst = base_meta / "minecraftinstance.json"
+        if cf_inst.is_file() and not detected_mc:
+            try:
+                ci = json.loads(cf_inst.read_text(encoding="utf-8", errors="ignore"))
+                if ci.get("name"):
+                    suggested_name = str(ci["name"]).strip()
+                if ci.get("gameVersion"):
+                    detected_mc = str(ci["gameVersion"]).strip()
+                bml = ci.get("baseModLoader") or {}
+                bml_name = str(bml.get("name") or "").lower()
+                for cand in ("neoforge", "fabric", "quilt", "forge"):
+                    if cand in bml_name:
+                        detected_loader = cand
+                        break
+            except Exception:
+                pass
+
     # Collect mods cleanly whether inside mods/, picked directly, or loose in custom layout
     mod_paths: list[Path] = []
     seen_mods = set()
@@ -3049,6 +3237,7 @@ def import_profile_from_directory(
     profile_name: str,
     mode: str = "organize",
     share_versions: bool = True,
+    single_version_only: bool = False,
     link_saves_from: str = None,
     auto_sort_loose: bool = True,
     preferred_loader: str = None,
@@ -3162,7 +3351,8 @@ def import_profile_from_directory(
     entry = build_profile_dirs(
         p_name,
         base_dir=base_cfg_val,
-        isolate_versions=not bool(share_versions),
+        isolate_versions=(not bool(share_versions)) or bool(single_version_only),
+        single_version_only=bool(single_version_only),
         link_saves_mode=link_mode,
         link_saves_profile=link_saves_from,
         preferred_loader=preferred_loader or info.get("detected_loader"),
@@ -3205,18 +3395,18 @@ def inspect_profile_directory_links(profile_name: str) -> list[dict]:
         dirs = {}
 
     dir_defs = [
-        ("base", "Base (Game Dir)"),
-        ("saves", "Saves (Worlds)"),
-        ("versions", "Versions"),
-        ("mods", "Mods"),
-        ("resourcepacks", "Resource Packs"),
-        ("shaderpacks", "Shader Packs"),
-        ("screenshots", "Screenshots"),
-        ("assets", "Assets"),
-        ("libraries", "Libraries"),
-        ("indexes", "Indexes"),
-        ("java", "Java"),
-        ("source", "Source"),
+        ("base", "Base (Game Dir)", "profile_root"),
+        ("saves", "Worlds (saves/)", "profile_content"),
+        ("mods", "Mods (mods/)", "profile_content"),
+        ("resourcepacks", "Resource Packs", "profile_content"),
+        ("shaderpacks", "Shader Packs", "profile_content"),
+        ("screenshots", "Screenshots", "profile_content"),
+        ("source", "Source Code (source/)", "profile_content"),
+        ("versions", "Versions", "versions"),
+        ("assets", "Assets (Sounds & Textures)", "shared_engine"),
+        ("indexes", "Asset Indexes", "shared_engine"),
+        ("libraries", "Libraries", "shared_engine"),
+        ("java", "Java Runtimes", "shared_engine"),
     ]
 
     # Map every resolved path -> set of OTHER profiles pointing to that same path
@@ -3224,7 +3414,7 @@ def inspect_profile_directory_links(profile_name: str) -> list[dict]:
     for other_name in profiles.keys():
         if other_name == profile_name:
             continue
-        for k, _ in dir_defs:
+        for k, _, _cat in dir_defs:
             try:
                 rp = str(get_dir(k, profile_name=other_name).resolve())
                 reverse_users.setdefault((k, rp), []).append(other_name)
@@ -3233,7 +3423,14 @@ def inspect_profile_directory_links(profile_name: str) -> list[dict]:
 
     results: list[dict] = []
     base_dir = get_dir("base", profile_name=profile_name)
-    for key, label in dir_defs:
+    is_single_ver = bool(dirs.get("single_version_only")) and (
+        bool(dirs.get("isolate_versions"))
+        or str((base_dir / "versions").resolve()) == str(get_dir("versions", profile_name=profile_name).resolve())
+    )
+    is_iso_ver = bool(dirs.get("isolate_versions")) or (
+        str((base_dir / "versions").resolve()) == str(get_dir("versions", profile_name=profile_name).resolve())
+    )
+    for key, label, category in dir_defs:
         resolved_p = get_dir(key, profile_name=profile_name)
         resolved_str = str(resolved_p.resolve())
         cfg_val = str(dirs.get(key) or "")
@@ -3264,7 +3461,33 @@ def inspect_profile_directory_links(profile_name: str) -> list[dict]:
 
         shared_by = reverse_users.get((key, resolved_str), [])
 
-        if link_mode == "profile" and link_target_prof:
+        if category == "shared_engine":
+            shared_default_p = str((get_download_dir() / key).resolve())
+            if resolved_str == shared_default_p:
+                badge = "Shared Engine Cache (Downloaded once for all profiles)"
+                status = "shared_engine"
+            elif shared_by:
+                preview = ", ".join(shared_by[:3]) + ("..." if len(shared_by) > 3 else "")
+                badge = f"Custom Shared with {len(shared_by)} profile(s): {preview}"
+                status = "shared_with_others"
+            else:
+                badge = "Custom Dedicated Folder (This profile only)"
+                status = "isolated"
+        elif key == "versions":
+            if is_single_ver:
+                badge = "One Version Only (This profile only)"
+                status = "isolated"
+            elif is_iso_ver:
+                badge = "Multiple Versions (Separate to this profile)"
+                status = "isolated"
+            elif shared_by:
+                preview = ", ".join(shared_by[:3]) + ("..." if len(shared_by) > 3 else "")
+                badge = f"Shared Versions Pool (Shared with {len(shared_by)}: {preview})"
+                status = "shared_with_others"
+            else:
+                badge = "Shared Versions Pool (All non-isolated profiles)"
+                status = "shared_engine"
+        elif link_mode == "profile" and link_target_prof:
             mech = "Symlink" if is_sym else ("Junction" if is_junc else ("Mirror Sync" if is_mirror else "Pending Link"))
             badge = f"Linked -> Profile '{link_target_prof}' ({mech})"
             status = "linked_profile"
@@ -3281,15 +3504,16 @@ def inspect_profile_directory_links(profile_name: str) -> list[dict]:
             status = "mirror_sync"
         elif shared_by:
             preview = ", ".join(shared_by[:3]) + ("..." if len(shared_by) > 3 else "")
-            badge = f"Shared with {len(shared_by)} profile(s): {preview}"
+            badge = f"Shared by {len(shared_by)} profile(s): {preview}"
             status = "shared_with_others"
         else:
-            badge = "Isolated (This profile only)"
+            badge = "Separate (This profile only)"
             status = "isolated"
 
         results.append({
             "key": key,
             "label": label,
+            "category": category,
             "configured": cfg_val or str(resolved_p),
             "resolved": resolved_str,
             "exists": resolved_p.exists(),
@@ -3331,6 +3555,7 @@ def get_profile_stats(profile_name: str) -> dict:
 
     ver_cfg = str(dirs.get("versions", "")).replace("\\", "/")
     is_isolated_vers = bool(dirs.get("isolate_versions")) or (ver_cfg and str((base_dir / "versions").resolve()).replace("\\", "/") == str(get_dir("versions", profile_name=profile_name).resolve()).replace("\\", "/"))
+    is_single_ver = bool(dirs.get("single_version_only")) and is_isolated_vers
 
     return {
         "base_dir": str(base_dir),
@@ -3343,12 +3568,44 @@ def get_profile_stats(profile_name: str) -> dict:
         "shaderpacks_count": sp_cnt,
         "versions": sorted(vers),
         "isolate_versions": is_isolated_vers,
+        "single_version_only": is_single_ver,
         "saves_link_mode": dirs.get("saves_link_mode", "isolated"),
         "saves_link_profile": dirs.get("saves_link_profile"),
         "preferred_loader": dirs.get("preferred_loader"),
         "preferred_version": dirs.get("preferred_version"),
         "ram_mb": dirs.get("ram_mb"),
     }
+
+
+def enforce_single_version_for_profile(profile_name: str, keep_version_id: Optional[str] = None) -> list[str]:
+    """
+    When `profile_name` uses One-Version-Per-Profile mode (`single_version_only=True`),
+    remove any other version folders/files from that profile's isolated versions/ directory
+    except `keep_version_id`. Returns list of removed version IDs.
+    """
+    cfg = load_launcher_config()
+    dirs = (cfg.get("profiles") or {}).get(profile_name, {})
+    if not isinstance(dirs, dict) or not dirs.get("single_version_only"):
+        return []
+
+    with profile_context(profile_name):
+        installed = sorted(get_downloaded_versions(profile_name=profile_name))
+        if keep_version_id is None and installed:
+            keep_version_id = installed[-1]
+        to_remove = [vid for vid in installed if vid != keep_version_id]
+        removed: list[str] = []
+        for vid in to_remove:
+            if delete_version_files(vid):
+                removed.append(vid)
+        if keep_version_id and isinstance(dirs.get("downloaded_latest_configs"), list):
+            kept_cfgs = [
+                c for c in dirs["downloaded_latest_configs"]
+                if isinstance(c, dict) and str(c.get("resolved_version") or "") == str(keep_version_id)
+            ]
+            if len(kept_cfgs) != len(dirs["downloaded_latest_configs"]):
+                dirs["downloaded_latest_configs"] = kept_cfgs
+                save_launcher_config(cfg)
+        return removed
 
 
 def rename_profile_in_config(old_name: str, new_name: str) -> tuple[bool, str]:
@@ -3404,6 +3661,7 @@ def duplicate_profile_in_config(
     new_entry = build_profile_dirs(
         new_n,
         isolate_versions=iso_v,
+        single_version_only=bool(src_stats.get("single_version_only")) and iso_v,
         link_saves_mode=src_dirs.get("saves_link_mode", "isolated") if not copy_saves else "isolated",
         link_saves_profile=src_dirs.get("saves_link_profile") if not copy_saves else None,
         preferred_loader=src_dirs.get("preferred_loader"),
@@ -3498,6 +3756,322 @@ def remove_pending_install_items(item_ids: set[str]) -> list[dict]:
     kept = [x for x in existing if str(x.get("id") or "") not in item_ids]
     save_pending_install_queue(kept)
     return kept
+
+
+def make_latest_config_id(loader_id: str, mc_spec: str, build_spec: str = "") -> str:
+    """
+    Build a canonical dynamic target ID ('latest-release', 'latest-snapshot', or
+    'latest-loader:<loader>:<mc_spec>:<build_channel>') if any axis uses a dynamic Latest selector.
+    Returns '' if the selection is completely concrete.
+    """
+    lid = str(loader_id or "none").strip().lower()
+    mc = str(mc_spec or "").strip()
+    b = str(build_spec or "").strip()
+
+    if lid != "none" and mc.startswith("latest-loader:"):
+        parts = mc.split(":", 3)
+        lid = (parts[1].strip().lower() if len(parts) > 1 and parts[1].strip() else lid)
+        mc = (parts[2].strip() if len(parts) > 2 else "")
+        if not b and len(parts) > 3:
+            b = parts[3].strip()
+
+    mc_is_dyn = mc in ("latest", "latest-release", "latest-snapshot") or mc.startswith("latest-loader:")
+    if lid == "none":
+        if mc in ("latest", "latest-release"):
+            return "latest-release"
+        if mc == "latest-snapshot":
+            return "latest-snapshot"
+        return mc if mc.startswith("latest-loader:") else ""
+
+    b_map = {
+        "__latest_recommended__": "recommended",
+        "__latest_beta__": "beta",
+        "__latest__": "latest",
+        "recommended": "recommended",
+        "beta": "beta",
+        "latest": "latest",
+    }
+    b_norm = b_map.get(b, b)
+    b_is_dyn = b in b_map
+    if not mc_is_dyn and not b_is_dyn:
+        return ""
+
+    mc_tok = "latest-release" if mc == "latest" else mc
+    if b_norm:
+        return f"latest-loader:{lid}:{mc_tok}:{b_norm}"
+    return f"latest-loader:{lid}:{mc_tok}" if mc_tok else f"latest-loader:{lid}"
+
+
+def format_latest_config_label(
+    entry: dict,
+    loader_names: Optional[dict] = None,
+    available_versions: Optional[list] = None,
+    is_offline: bool = False,
+) -> str:
+    """Format a downloaded dynamic configuration entry consistently for Play tab and Create Shortcut."""
+    lid = str(entry.get("loader_id") or "none").strip().lower()
+    mc_spec = str(entry.get("mc_spec") or "").strip()
+    b_spec = str(entry.get("build_spec") or "").strip()
+    resolved_ver = str(entry.get("resolved_version") or "").strip()
+
+    if lid == "none":
+        is_snap = mc_spec == "latest-snapshot"
+        chan = "Snapshot" if is_snap else "Release"
+        online_mc = None
+        for v_id, v_type, _d in (available_versions or []):
+            if (is_snap and v_type in ("snapshot", "release")) or (not is_snap and v_type == "release"):
+                online_mc = str(v_id)
+                break
+        if online_mc and resolved_ver and online_mc != resolved_ver:
+            base = f"Latest Minecraft ({chan} — {resolved_ver} installed, {online_mc} latest)"
+        elif resolved_ver:
+            base = f"Latest Minecraft ({chan}: {resolved_ver})"
+        else:
+            base = f"Latest Minecraft ({chan})"
+    else:
+        ldr_disp = (loader_names or {}).get(lid) or lid.replace("_", " ").title()
+        if mc_spec in ("latest", "latest-release"):
+            mc_disp = "Latest Release"
+        elif mc_spec == "latest-snapshot":
+            mc_disp = "Latest Snapshot"
+        elif mc_spec:
+            mc_disp = f"MC {mc_spec}"
+        else:
+            mc_disp = "Latest Compatible MC"
+
+        b_labels = {
+            "__latest_recommended__": "Latest Recommended",
+            "recommended": "Latest Recommended",
+            "__latest_beta__": "Latest Beta",
+            "beta": "Latest Beta",
+            "__latest__": "Latest Build",
+            "latest": "Latest Build",
+        }
+        b_disp = b_labels.get(b_spec, b_spec)
+        head = f"{ldr_disp} — {b_disp}" if b_disp else ldr_disp
+        tail = f"{mc_disp}: {resolved_ver}" if resolved_ver else mc_disp
+        base = f"{head} ({tail})"
+
+    if is_offline:
+        base += " (Offline)"
+    return base + " [Downloaded]"
+
+
+def format_latest_config_short_tag(entry: dict) -> str:
+    """Short badge tag describing a dynamic config for Profiles -> Downloaded Versions list."""
+    lid = str(entry.get("loader_id") or "none").strip().lower()
+    mc_spec = str(entry.get("mc_spec") or "").strip()
+    b_spec = str(entry.get("build_spec") or "").strip()
+    parts = []
+    if lid == "none":
+        parts.append("Latest Snapshot" if mc_spec == "latest-snapshot" else "Latest Release")
+    else:
+        b_map = {
+            "__latest_recommended__": "Latest Recommended",
+            "recommended": "Latest Recommended",
+            "__latest_beta__": "Latest Beta",
+            "beta": "Latest Beta",
+            "__latest__": "Latest Build",
+            "latest": "Latest Build",
+        }
+        if b_spec in b_map:
+            parts.append(b_map[b_spec])
+        if mc_spec in ("latest", "latest-release"):
+            parts.append("Latest Release")
+        elif mc_spec == "latest-snapshot":
+            parts.append("Latest Snapshot")
+    return " / ".join(parts) or "Latest"
+
+
+def get_downloaded_latest_configs(profile_name: str = None, downloaded_versions: set = None) -> list[dict]:
+    """Return downloaded dynamic/latest configurations for profile_name whose resolved version exists on disk."""
+    cfg = load_launcher_config()
+    prof = profile_name or cfg.get("active_profile", "Default")
+    prof_entry = (cfg.get("profiles") or {}).get(prof)
+    if not isinstance(prof_entry, dict):
+        return []
+    raw_list = prof_entry.get("downloaded_latest_configs")
+    if not isinstance(raw_list, list):
+        return []
+    dl_set = set(downloaded_versions) if downloaded_versions is not None else set(get_downloaded_versions(profile_name=prof))
+    valid: list[dict] = []
+    seen_ids: set[str] = set()
+    for item in raw_list:
+        if not isinstance(item, dict):
+            continue
+        tid = str(item.get("target_id") or "").strip()
+        rver = str(item.get("resolved_version") or "").strip()
+        if tid and rver in dl_set and tid not in seen_ids:
+            seen_ids.add(tid)
+            valid.append(dict(item))
+    return valid
+
+
+def record_downloaded_latest_config(
+    profile_name: Optional[str],
+    loader_id: str,
+    mc_spec: str,
+    build_spec: str,
+    resolved_mc: str,
+    resolved_version: str,
+) -> Optional[str]:
+    """Persist a dynamic 'Latest ...' / loader channel configuration that the user downloaded."""
+    target_id = make_latest_config_id(loader_id, mc_spec, build_spec)
+    rver = str(resolved_version or "").strip()
+    if not target_id or not rver:
+        return None
+
+    cfg = load_launcher_config()
+    prof = profile_name or cfg.get("active_profile", "Default")
+    profiles = cfg.setdefault("profiles", {})
+    if prof not in profiles or not isinstance(profiles.get(prof), dict):
+        profiles[prof] = build_profile_dirs(prof)
+    existing = profiles[prof].get("downloaded_latest_configs")
+    if not isinstance(existing, list):
+        existing = []
+
+    b_norm = {
+        "__latest_recommended__": "recommended",
+        "__latest_beta__": "beta",
+        "__latest__": "latest",
+    }.get(str(build_spec or "").strip(), str(build_spec or "").strip())
+
+    entry = {
+        "target_id": target_id,
+        "loader_id": str(loader_id or "none").strip().lower(),
+        "mc_spec": str(mc_spec or "").strip(),
+        "build_spec": b_norm,
+        "resolved_mc": str(resolved_mc or "").strip(),
+        "resolved_version": rver,
+    }
+    updated = [dict(x) for x in existing if isinstance(x, dict) and str(x.get("target_id") or "").strip() != target_id]
+    updated.insert(0, entry)
+    profiles[prof]["downloaded_latest_configs"] = updated
+    save_launcher_config(cfg)
+    return target_id
+
+
+def needs_first_time_setup() -> bool:
+    """Return True when the launcher has not completed initial onboarding / setup yet."""
+    cfg = load_launcher_config()
+    if "first_time_setup_done" in cfg:
+        return not bool(cfg.get("first_time_setup_done"))
+    if cfg.get("profiles"):
+        return False
+    return not has_any_downloads()
+
+
+def mark_first_time_setup_done(done: bool = True) -> None:
+    """Persist whether initial setup / import onboarding has been completed."""
+    cfg = load_launcher_config()
+    cfg["first_time_setup_done"] = bool(done)
+    save_launcher_config(cfg)
+
+
+def discover_external_installations(custom_sources: Optional[list[tuple[str, str, Path]]] = None) -> list[dict]:
+    """
+    Auto-detect existing Minecraft installations/instances from Official Launcher,
+    CurseForge, Modrinth App, and Prism/MultiMC so new users can import in 1 click.
+
+    `custom_sources` accepts `(source_app, kind, path)` tuples where `kind` is `'root'`
+    (single Minecraft folder like `.minecraft`) or `'instances'` (directory of instance subfolders).
+    """
+    sources: list[tuple[str, str, Path]] = []
+    if custom_sources is not None:
+        sources.extend(custom_sources)
+    else:
+        home = Path.home()
+        appdata = Path(os.environ.get("APPDATA", "")) if os.environ.get("APPDATA") else None
+        if sys.platform == "win32":
+            if appdata:
+                sources.extend([
+                    ("Official Minecraft Launcher", "root", appdata / ".minecraft"),
+                    ("Modrinth App", "instances", appdata / "ModrinthApp" / "profiles"),
+                    ("Modrinth App", "instances", appdata / "com.modrinth.theseus" / "profiles"),
+                    ("Prism Launcher", "instances", appdata / "PrismLauncher" / "instances"),
+                    ("MultiMC", "instances", appdata / "MultiMC" / "instances"),
+                ])
+            sources.extend([
+                ("CurseForge", "instances", home / "curseforge" / "minecraft" / "Instances"),
+                ("CurseForge", "instances", home / "Documents" / "curseforge" / "minecraft" / "Instances"),
+            ])
+        elif sys.platform == "darwin":
+            app_sup = home / "Library" / "Application Support"
+            sources.extend([
+                ("Official Minecraft Launcher", "root", app_sup / "minecraft"),
+                ("CurseForge", "instances", home / "Documents" / "curseforge" / "minecraft" / "Instances"),
+                ("CurseForge", "instances", app_sup / "curseforge" / "minecraft" / "Instances"),
+                ("Modrinth App", "instances", app_sup / "ModrinthApp" / "profiles"),
+                ("Modrinth App", "instances", app_sup / "com.modrinth.theseus" / "profiles"),
+                ("Prism Launcher", "instances", app_sup / "PrismLauncher" / "instances"),
+            ])
+        else:
+            sources.extend([
+                ("Official Minecraft Launcher", "root", home / ".minecraft"),
+                ("Modrinth App", "instances", home / ".config" / "ModrinthApp" / "profiles"),
+                ("Modrinth App", "instances", home / ".local" / "share" / "ModrinthApp" / "profiles"),
+                ("Modrinth App", "instances", home / ".config" / "com.modrinth.theseus" / "profiles"),
+                ("Prism Launcher", "instances", home / ".local" / "share" / "PrismLauncher" / "instances"),
+                ("MultiMC", "instances", home / ".local" / "share" / "MultiMC" / "instances"),
+            ])
+
+    found: list[dict] = []
+    seen_paths: set[str] = set()
+
+    def _inspect_candidate(source_app: str, path: Path, fallback_name: str):
+        try:
+            if not path.is_dir():
+                return
+            resolved = str(path.resolve())
+            if resolved in seen_paths:
+                return
+            info = analyze_import_directory(path)
+            if not info.get("exists"):
+                return
+            has_content = any([
+                info.get("mods_count", 0) > 0,
+                info.get("worlds_count", 0) > 0,
+                len(info.get("versions_found") or []) > 0,
+                info.get("resourcepacks_count", 0) > 0,
+                info.get("shaderpacks_count", 0) > 0,
+                info.get("has_options_txt"),
+                info.get("has_servers_dat"),
+                (Path(info["resolved_root"]) / "launcher_profiles.json").is_file(),
+            ])
+            if not has_content:
+                return
+            seen_paths.add(resolved)
+            name = fallback_name if fallback_name else (info.get("suggested_name") or path.name)
+            if source_app != "Official Minecraft Launcher" and info.get("suggested_name"):
+                name = info["suggested_name"]
+            found.append({
+                "source_app": source_app,
+                "name": name,
+                "path": resolved,
+                "loader": info.get("detected_loader") or "none",
+                "mc_version": info.get("detected_mc_version") or "",
+                "mods_count": int(info.get("mods_count", 0)),
+                "worlds_count": int(info.get("worlds_count", 0)),
+                "versions_count": len(info.get("versions_found") or []),
+                "resourcepacks_count": int(info.get("resourcepacks_count", 0)),
+                "shaderpacks_count": int(info.get("shaderpacks_count", 0)),
+            })
+        except Exception:
+            pass
+
+    for source_app, kind, base_p in sources:
+        if not base_p or not base_p.is_dir():
+            continue
+        if kind == "root":
+            _inspect_candidate(source_app, base_p, "Official Minecraft")
+        else:
+            try:
+                for child in sorted(base_p.iterdir(), key=lambda x: x.name.lower()):
+                    if child.is_dir() and not child.name.startswith("."):
+                        _inspect_candidate(source_app, child, child.name)
+            except Exception:
+                pass
+    return found
 
 
 if __name__ == "__main__":
