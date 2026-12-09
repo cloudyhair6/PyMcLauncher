@@ -263,6 +263,8 @@ def download_libraries(version_id, json_mode=None, is_dev_mode=None):
 
     candidate_items = []
     for library in libraries:
+        if library.get('clientreq') is False or (library.get('serverreq') and not library.get('clientreq')):
+            continue
         downloads = library.get('downloads') or {}
         if 'artifact' in downloads:
             artifact = downloads['artifact']
@@ -296,6 +298,10 @@ def download_libraries(version_id, json_mode=None, is_dev_mode=None):
                 fname = f"{art}-{ver}-{cls}.{ext}" if cls else f"{art}-{ver}.{ext}"
                 rel_path = f"{grp.replace('.', '/')}/{art}/{ver}/{fname}"
                 base_url = library.get('url') or "https://libraries.minecraft.net/"
+                if base_url.startswith("http://files.minecraftforge.net/maven"):
+                    base_url = "https://maven.minecraftforge.net/"
+                elif base_url.rstrip("/") == "https://repo.spongepowered.org/maven":
+                    base_url = "https://repo.spongepowered.org/repository/maven-public/"
                 full_url = f"{base_url.rstrip('/')}/{rel_path}"
                 lib_target = resolve_library_file(rel_path, libraries_dir=libraries_dir, expected_sha1=library.get('sha1') or None)
                 # Avoid forcing re-download of local processor-generated Forge client/srg jars unless explicitly downloadable

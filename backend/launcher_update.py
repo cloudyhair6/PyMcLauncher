@@ -53,6 +53,7 @@ REPO = "PyMcLauncher"
 USER_AGENT = "Python-Latest-Version-Detector"
 DEFAULT_OPTION = "Minecraft Launcher for PC"
 DEFAULT_LAUNCHER_VERSION = "v3.1"
+DEFAULT_IS_PRERELEASE = False
 
 
 def _resolve_root_dir() -> Path:
@@ -443,7 +444,64 @@ def _lookup_setting(mapping: dict | None, *names: str):
     return None
 
 
+def _read_pe_is_prerelease(exe_path) -> bool | None:
+    """Return True/False from Windows PE VS_FIXEDFILEINFO VS_FF_PRERELEASE, or None if unavailable."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        ver_dll = ctypes.windll.version
+        dummy = wintypes.DWORD(0)
+        size = ver_dll.GetFileVersionInfoSizeW(str(exe_path), ctypes.byref(dummy))
+        if not size:
+            return None
+        buf = ctypes.create_string_buffer(size)
+        if not ver_dll.GetFileVersionInfoW(str(exe_path), 0, size, buf):
+            return None
+
+        class _VS_FIXEDFILEINFO(ctypes.Structure):
+            _fields_ = [
+                ("dwSignature", wintypes.DWORD),
+                ("dwStrucVersion", wintypes.DWORD),
+                ("dwFileVersionMS", wintypes.DWORD),
+                ("dwFileVersionLS", wintypes.DWORD),
+                ("dwProductVersionMS", wintypes.DWORD),
+                ("dwProductVersionLS", wintypes.DWORD),
+                ("dwFileFlagsMask", wintypes.DWORD),
+                ("dwFileFlags", wintypes.DWORD),
+                ("dwFileOS", wintypes.DWORD),
+                ("dwFileType", wintypes.DWORD),
+                ("dwFileSubtype", wintypes.DWORD),
+                ("dwFileDateMS", wintypes.DWORD),
+                ("dwFileDateLS", wintypes.DWORD),
+            ]
+
+        ptr = ctypes.c_void_p()
+        length = wintypes.UINT(0)
+        if not ver_dll.VerQueryValueW(buf, "\\", ctypes.byref(ptr), ctypes.byref(length)):
+            return None
+        if not ptr or length.value < ctypes.sizeof(_VS_FIXEDFILEINFO):
+            return None
+        ffi = _VS_FIXEDFILEINFO.from_address(ptr.value)
+        if ffi.dwSignature != 0xFEEF04BD:
+            return None
+        mask = ffi.dwFileFlagsMask or 0x3F
+        return bool((ffi.dwFileFlags & mask) & 0x2)
+    except Exception:
+        return None
+
+
+def _is_build_prerelease() -> bool:
+    if getattr(sys, "frozen", False) and sys.platform == "win32":
+        pe_flag = _read_pe_is_prerelease(sys.executable)
+        if pe_flag is not None:
+            return pe_flag
+    return bool(globals().get("DEFAULT_IS_PRERELEASE", False)) or _looks_like_prerelease_tag(DEFAULT_LAUNCHER_VERSION)
+
+
 def get_default_channel(download_options: dict | None = None) -> str:
+    if download_options is None and _is_build_prerelease():
+        return "prerelease"
     settings = _find_settings_block(download_options)
     cfg_val = _lookup_setting(settings, "default channel", "channel")
     if cfg_val:
@@ -451,7 +509,7 @@ def get_default_channel(download_options: dict | None = None) -> str:
         if any(k in c for k in ("pre", "beta", "alpha", "rc", "nightly")):
             return "prerelease"
         return "stable"
-    return "stable"
+    return "prerelease" if _is_build_prerelease() else "stable"
 
 
 def extract_channels(download_options: dict | None = None) -> list[str]:
@@ -815,7 +873,7 @@ def get_release_for_tag(tag: str, releases: list[dict] | None = None) -> dict | 
 
 
 def _looks_like_prerelease_tag(tag: str) -> bool:
-    return bool(re.search(r"[-._](pre|alpha|beta|rc|dev)\b", normalize_version_tag(tag)))
+    return bool(re.search(r"[-._](pre(?:release)?|alpha|beta|rc|dev)(?=$|[-._0-9])", normalize_version_tag(tag), re.IGNORECASE))
 
 
 def _is_tag_prerelease_name(tag: str) -> bool:

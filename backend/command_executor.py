@@ -477,6 +477,8 @@ class CommandExecutor:
             # Build classpath from 'libraries' entries (respect order)
             libs = version_info.get('libraries', [])
             for lib in libs:
+                if lib.get('clientreq') is False or (lib.get('serverreq') and not lib.get('clientreq')):
+                    continue
                 if not is_allowed_by_rules(lib.get('rules', [])):
                     continue
                 if not is_correct_native_arch(lib.get('name', '')):

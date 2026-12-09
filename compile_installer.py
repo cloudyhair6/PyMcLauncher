@@ -38,9 +38,14 @@ def build_installer(meta: BuildMetadata | None = None, log_cb=None) -> Path:
 
     ensure_build_dependencies(force_install=meta.install_reqs, log_cb=log_cb)
 
-    if meta.update_source_version:
+    if meta.update_source_version or meta.sync_default_channel:
         ch_val = ("prerelease" if meta.is_prerelease else "stable") if meta.sync_default_channel else None
-        sync_version_in_sources(meta.version, default_channel=ch_val, log_cb=log_cb)
+        sync_version_in_sources(
+            meta.version if meta.update_source_version else None,
+            default_channel=ch_val,
+            is_prerelease=meta.is_prerelease if meta.update_source_version else None,
+            log_cb=log_cb,
+        )
 
     spec_dir, pyi_work_dir = prepare_pyinstaller_work_dir("installer", clean=meta.clean)
     out_dir = Path(meta.out_dir).resolve()

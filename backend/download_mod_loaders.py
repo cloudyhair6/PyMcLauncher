@@ -179,7 +179,11 @@ _META_ENDPOINTS: Dict[str, str] = {
 
 def _strip_meta_ver(vid: str, prefix: str, mc_ver: str) -> Tuple[str, Optional[str]]:
     """Extract (base_mc_version, loader_build) cleanly even when build or mc_version contains hyphens."""
-    rest = vid[len(prefix):] if vid.lower().startswith(prefix.lower()) else vid
+    rest = vid
+    for pfx in (prefix, "fabric-loader-"):
+        if vid.lower().startswith(pfx.lower()):
+            rest = vid[len(pfx):]
+            break
     if mc_ver:
         suffix = f"-{mc_ver}"
         if rest.endswith(suffix) and len(rest) > len(suffix):
@@ -785,6 +789,8 @@ def get_loader_versions(loader_id: str, mc_version: str, refresh: bool = False) 
         repo_url = (ver_node.get("repo") or {}).get("url") or "https://dl.liteloader.com/versions/"
         arts = ver_node.get("artefacts") or {}
         ll_group = arts.get("com.mumfrey:liteloader") or {}
+        if not ll_group and isinstance(ver_node.get("snapshots"), dict):
+            ll_group = (ver_node["snapshots"].get("com.mumfrey:liteloader") or {})
         for key, info in ll_group.items():
             if not isinstance(info, dict):
                 continue
@@ -794,7 +800,7 @@ def get_loader_versions(loader_id: str, mc_version: str, refresh: bool = False) 
                 "version": ver,
                 "full_id": ver,
                 "mc_version": mc_version,
-                "tag": "latest" if key == "latest" else "",
+                "tag": "latest" if key == "latest" else ("snapshot" if "SNAPSHOT" in ver.upper() else ""),
                 "extra": {
                     "tweakClass": info.get("tweakClass") or "com.mumfrey.liteloader.launch.LiteLoaderTweaker",
                     "libraries": info.get("libraries") or [],
@@ -802,7 +808,7 @@ def get_loader_versions(loader_id: str, mc_version: str, refresh: bool = False) 
                     "file": fpath,
                 },
             })
-        # Also allow snapshots if only snapshots node exists
+        # Also allow snapshots if only snapshots.libraries exists
         snap_group = ((ver_node.get("snapshots") or {}).get("libraries"))
         if not versions_out and isinstance(snap_group, list):
             snap_ver = f"{mc_version}-SNAPSHOT"
@@ -976,9 +982,12 @@ def _download_version_json_libraries(version_json: dict, libs_dir: Path, cb=None
     for lib in libs:
         if not isinstance(lib, dict):
             continue
+        if lib.get("clientreq") is False or (lib.get("serverreq") and not lib.get("clientreq")):
+            continue
         rel_path = None
         url = None
         sha1 = None
+        fallback_urls: List[str] = []
         dl = lib.get("downloads") or {}
         if isinstance(dl.get("artifact"), dict) and dl["artifact"].get("url"):
             rel_path = dl["artifact"].get("path")
@@ -987,9 +996,18 @@ def _download_version_json_libraries(version_json: dict, libs_dir: Path, cb=None
         elif lib.get("name"):
             rel_path = _maven_rel_path(lib["name"])
             if rel_path:
-                base_u = (lib.get("url") or "https://libraries.minecraft.net/").rstrip("/")
-                url = f"{base_u}/{rel_path}"
+                raw_base = (lib.get("url") or "").strip()
+                base_u = raw_base or "https://libraries.minecraft.net/"
+                if base_u.startswith("http://files.minecraftforge.net/maven"):
+                    base_u = "https://maven.minecraftforge.net/"
+                elif base_u.rstrip("/") == "https://repo.spongepowered.org/maven":
+                    base_u = "https://repo.spongepowered.org/repository/maven-public/"
+                url = f"{base_u.rstrip('/')}/{rel_path}"
                 sha1 = lib.get("sha1")
+                for fb_root in ("https://maven.minecraftforge.net", "https://repo1.maven.org/maven2", "https://libraries.minecraft.net"):
+                    fb_u = f"{fb_root}/{rel_path}"
+                    if fb_u != url:
+                        fallback_urls.append(fb_u)
         if not rel_path or not url:
             continue
         dest = libs_dir / rel_path
@@ -1000,7 +1018,7 @@ def _download_version_json_libraries(version_json: dict, libs_dir: Path, cb=None
             continue
         seen_dest.add(key)
         dest.parent.mkdir(parents=True, exist_ok=True)
-        tasks.append((url, dest, sha1))
+        tasks.append((url, fallback_urls, dest, sha1))
 
     if not tasks:
         return []
@@ -1011,13 +1029,18 @@ def _download_version_json_libraries(version_json: dict, libs_dir: Path, cb=None
     lock = threading.Lock()
     _emit_progress(cb, start_pct, f"Downloading {total} loader libraries in parallel...", json_mode)
 
-    def _dl_one(url: str, dest: Path, sha1: Optional[str]) -> Tuple[bool, str]:
+    def _dl_one(url: str, fallback_urls: List[str], dest: Path, sha1: Optional[str]) -> Tuple[bool, str]:
         ok = download_file(url, dest, expected_sha1=sha1, show_progress=False, json_output=False)
+        if not ok:
+            for fb_url in fallback_urls:
+                if download_file(fb_url, dest, expected_sha1=sha1, show_progress=False, json_output=False):
+                    ok = True
+                    break
         return ok, dest.name
 
     workers = min(12, total)
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [pool.submit(_dl_one, u, d, s) for (u, d, s) in tasks]
+        futures = [pool.submit(_dl_one, u, fbs, d, s) for (u, fbs, d, s) in tasks]
         for fut in as_completed(futures):
             ok, fname = fut.result()
             with lock:
@@ -1380,14 +1403,25 @@ def _install_liteloader(mc_version: str, version_entry: dict, cb=None, json_mode
     if jar_file:
         coords = f"com.mumfrey:liteloader:{lver}"
         rel_p = _maven_rel_path(coords)
-        libs.append({"name": coords, "url": repo_url + "/"})
+        resolved_jar_url = f"{repo_url}/{rel_p}" if rel_p else f"{repo_url}/{mc_version}/{jar_file}"
         if rel_p:
             dl_target = get_dir("libraries") / rel_p
+            dl_target.parent.mkdir(parents=True, exist_ok=True)
             if not dl_target.exists():
-                jar_url = f"{repo_url}/{rel_p}"
-                if not download_file(jar_url, dl_target, show_progress=False):
-                    # Legacy flat url under versions repo
-                    download_file(f"{repo_url}/{mc_version}/{jar_file}", dl_target, show_progress=False)
+                for cand_url in (
+                    f"{repo_url}/{rel_p}",
+                    f"{repo_url}/com/mumfrey/liteloader/{lver}/{jar_file}",
+                    f"{repo_url}/{mc_version}/{jar_file}",
+                ):
+                    if download_file(cand_url, dl_target, show_progress=False):
+                        resolved_jar_url = cand_url
+                        break
+            if not dl_target.exists() or dl_target.stat().st_size == 0:
+                return False, "", f"Failed to download LiteLoader JAR for {mc_version} ({lver})."
+            libs.append({
+                "name": coords,
+                "downloads": {"artifact": {"path": rel_p, "url": resolved_jar_url}},
+            })
 
     for dep in (extra.get("libraries") or []):
         if isinstance(dep, dict) and dep.get("name"):
@@ -1396,19 +1430,14 @@ def _install_liteloader(mc_version: str, version_entry: dict, cb=None, json_mode
                 dep_copy["url"] = repo_url + "/"
             libs.append(dep_copy)
 
-    parent_json = get_version_json(mc_version, resolve_inheritance=True) or {}
     profile = {
         "id": ver_id,
         "inheritsFrom": mc_version,
         "type": "release",
         "mainClass": "net.minecraft.launchwrapper.Launch",
+        "arguments": {"game": ["--tweakClass", tweak_class]},
         "libraries": libs,
     }
-    if isinstance(parent_json.get("arguments"), dict):
-        profile["arguments"] = {"game": ["--tweakClass", tweak_class]}
-    else:
-        parent_mc_args = parent_json.get("minecraftArguments") or ""
-        profile["minecraftArguments"] = f"{parent_mc_args} --tweakClass {tweak_class}".strip()
 
     failed = _download_version_json_libraries(profile, get_dir("libraries"), cb=cb, json_mode=json_mode, start_pct=50.0, end_pct=95.0)
     if failed:
@@ -1464,10 +1493,13 @@ def _install_rift(mc_version: str, version_entry: dict, cb=None, json_mode=False
             return False, "", f"Failed to download Rift JAR from {dl_url}."
 
     libs = [
-        {"name": coords},
+        {
+            "name": coords,
+            "downloads": {"artifact": {"path": rel_p, "url": dl_url or ""}},
+        },
         {"name": "net.minecraft:launchwrapper:1.12", "url": "https://libraries.minecraft.net/"},
         {"name": "org.ow2.asm:asm-all:5.2", "url": "https://repo1.maven.org/maven2/"},
-        {"name": "org.spongepowered:mixin:0.7.11-SNAPSHOT", "url": "https://repo.spongepowered.org/maven/"},
+        {"name": "org.spongepowered:mixin:0.7.11-SNAPSHOT", "url": "https://repo.spongepowered.org/repository/maven-public/"},
     ]
     profile = {
         "id": ver_id,
@@ -1498,15 +1530,40 @@ def _install_bta_babric(mc_version: str, version_entry: dict, cb=None, json_mode
     dl_url = version_entry.get("download_url")
 
     if babric_loader:
-        ok, ver_id, msg = _install_meta_loader("babric", "b1.7.3", babric_loader, cb=cb, json_mode=json_mode)
-        if ok and dl_url:
-            mods_dir = get_dir("base") / "mods"
+        v_root = get_dir("versions")
+        safe_tag = re.sub(r"[^A-Za-z0-9._-]+", "-", tag).strip("-") or "bta"
+        bta_ver_id = f"bta-{safe_tag}-babric-{babric_loader}"
+        expected_base_id = f"fabric-loader-{babric_loader}-b1.7.3"
+        base_existed_before = (v_root / expected_base_id).exists()
+
+        ok, base_babric_id, _msg = _install_meta_loader("babric", "b1.7.3", babric_loader, cb=cb, json_mode=json_mode)
+        if not ok:
+            return False, "", "Could not resolve Babric loader for BTA."
+
+        src_json_p = v_root / base_babric_id / f"{base_babric_id}.json"
+        if src_json_p.is_file():
+            try:
+                prof_data = json.loads(src_json_p.read_text(encoding="utf-8"))
+                prof_data["id"] = bta_ver_id
+                prof_data["inheritsFrom"] = "b1.7.3"
+                bta_dir = v_root / bta_ver_id
+                bta_dir.mkdir(parents=True, exist_ok=True)
+                (bta_dir / f"{bta_ver_id}.json").write_text(json.dumps(prof_data, indent=2), encoding="utf-8")
+                if not base_existed_before and (v_root / base_babric_id).exists() and bta_ver_id != base_babric_id:
+                    shutil.rmtree(v_root / base_babric_id, ignore_errors=True)
+            except Exception:
+                bta_ver_id = base_babric_id
+        else:
+            bta_ver_id = base_babric_id
+
+        if dl_url:
+            mods_dir = get_dir("mods")
             mods_dir.mkdir(parents=True, exist_ok=True)
-            bta_jar = mods_dir / f"bta-{tag}.jar"
+            bta_jar = mods_dir / f"bta-{safe_tag}.jar"
             if not bta_jar.exists():
-                download_file(dl_url, bta_jar, show_progress=False)
-        if ok:
-            return True, ver_id, f"Installed BTA ({tag}) via {ver_id}."
+                if not download_file(dl_url, bta_jar, show_progress=False):
+                    return False, "", f"Failed to download BTA archive from {dl_url}."
+        return True, bta_ver_id, f"Installed BTA ({tag}) via {bta_ver_id}."
 
     return False, "", "Could not resolve Babric loader for BTA."
 

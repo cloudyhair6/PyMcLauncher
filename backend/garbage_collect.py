@@ -12,7 +12,18 @@ for _p in [str(_pkg_dir), str(_root_dir)]:
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from utils import get_download_dir, get_dir, get_downloaded_versions, load_launcher_config, load_accounts, get_active_profile_id
+from utils import (
+    ROOT_DIR,
+    collect_version_parent_ids,
+    get_active_profile_id,
+    get_dir,
+    get_download_dir,
+    get_downloaded_versions,
+    get_hidden_dependency_versions,
+    load_accounts,
+    load_launcher_config,
+    save_launcher_config,
+)
 
 
 def _on_rm_error(func, path, exc_info):
@@ -106,10 +117,183 @@ def _expand_dir_for_deletion(dir_path: Path, files_out: list, dirs_out: list, pr
         dirs_out.append((root_p.name, root_p))
 
 
+def _maven_rel_path(coords: str) -> str | None:
+    clean = str(coords or "").strip()
+    if not clean:
+        return None
+    ext = "jar"
+    if "@" in clean:
+        clean, ext = clean.rsplit("@", 1)
+    parts = clean.split(":")
+    if len(parts) < 3:
+        return None
+    grp, art, ver = parts[0], parts[1], parts[2]
+    cls = parts[3] if len(parts) >= 4 else ""
+    fname = f"{art}-{ver}-{cls}.{ext}" if cls else f"{art}-{ver}.{ext}"
+    return f"{grp.replace('.', '/')}/{art}/{ver}/{fname}"
+
+
+def _read_raw_version_json(v_id: str, search_dirs: list[Path]) -> dict | None:
+    for sd in search_dirs:
+        for jp in (sd / v_id / f"{v_id}.json", sd / f"{v_id}.json"):
+            if jp.is_file():
+                try:
+                    data = json.loads(jp.read_text(encoding="utf-8", errors="ignore"))
+                    if isinstance(data, dict):
+                        return data
+                except Exception:
+                    pass
+    return None
+
+
+def _load_version_chain_local(v_id: str, search_dirs: list[Path]) -> list[dict]:
+    """Return [root_parent, ..., child] raw JSON dicts from local disk without network calls."""
+    chain: list[dict] = []
+    seen: set[str] = set()
+    cur = str(v_id or "").strip()
+    while cur and cur not in seen:
+        seen.add(cur)
+        raw = _read_raw_version_json(cur, search_dirs)
+        if not raw:
+            break
+        chain.append(raw)
+        parent = str(raw.get("inheritsFrom") or "").strip()
+        if not parent or parent == cur:
+            break
+        cur = parent
+    chain.reverse()
+    return chain
+
+
+def _extract_modloader_runtime_refs(
+    chain: list[dict],
+    libs_dir: Path,
+    used_libraries: set[str],
+    used_lib_prefixes: set[str],
+):
+    """Preserve libraries, -javaagent JARs, JVM module paths, and Forge/NeoForge FML outputs."""
+    fml_vals: dict[str, str] = {}
+    libs_dir_norm = str(libs_dir.resolve()).replace("\\", "/").rstrip("/").lower()
+
+    def _add_path_token(raw_tok: str):
+        tok = str(raw_tok or "").strip().strip('"').strip("'")
+        if not tok:
+            return
+        tok_norm = tok.replace("\\", "/")
+        for var in ("${library_directory}", "${libraries_directory}"):
+            if var in tok_norm:
+                rel = tok_norm.split(var, 1)[1].lstrip("/")
+                if rel:
+                    used_libraries.add(rel)
+                return
+        tok_low = tok_norm.lower()
+        if tok_low.startswith(libs_dir_norm + "/"):
+            used_libraries.add(tok_norm[len(libs_dir_norm) + 1:])
+            return
+        if "/libraries/" in tok_low:
+            used_libraries.add(tok_norm[tok_low.index("/libraries/") + len("/libraries/"):])
+
+    for node in chain:
+        # 1. Version JSON libraries (including classifiers and @ext)
+        for lib in (node.get("libraries") or []):
+            if not isinstance(lib, dict):
+                continue
+            if not is_allowed_by_rules(lib.get("rules", [])):
+                continue
+
+            downloads_node = lib.get("downloads") or {}
+            artifact = downloads_node.get("artifact") or {}
+            path_str = artifact.get("path") if isinstance(artifact, dict) else None
+            if path_str:
+                rel_p = str(Path(path_str).as_posix())
+                used_libraries.add(rel_p)
+                if any(tok in rel_p for tok in ("net/minecraftforge/forge/", "net/neoforged/neoforge/", "net/neoforged/forge/", "net/minecraft/client/")):
+                    used_lib_prefixes.add(rel_p.rsplit("/", 1)[0] + "/")
+
+            classifiers = downloads_node.get("classifiers") or {}
+            if isinstance(classifiers, dict):
+                for cls_artifact in classifiers.values():
+                    if isinstance(cls_artifact, dict) and cls_artifact.get("path"):
+                        used_libraries.add(str(Path(cls_artifact["path"]).as_posix()))
+
+            if not path_str and lib.get("name"):
+                rel_p = _maven_rel_path(lib["name"])
+                if rel_p:
+                    used_libraries.add(rel_p)
+                    if any(tok in rel_p for tok in ("net/minecraftforge/forge/", "net/neoforged/neoforge/", "net/neoforged/forge/", "net/minecraft/client/")):
+                        used_lib_prefixes.add(rel_p.rsplit("/", 1)[0] + "/")
+
+        # 2. JVM & Game arguments (-javaagent:, -p / --module-path, --fml.*)
+        args_node = node.get("arguments")
+        jvm_items: list[str] = []
+        game_items: list[str] = []
+        if isinstance(args_node, dict):
+            for entry in (args_node.get("jvm") or []):
+                if isinstance(entry, str):
+                    jvm_items.append(entry)
+                elif isinstance(entry, dict) and "value" in entry and is_allowed_by_rules(entry.get("rules", [])):
+                    val = entry.get("value")
+                    if isinstance(val, list):
+                        jvm_items.extend(str(x) for x in val)
+                    elif isinstance(val, str):
+                        jvm_items.append(val)
+            for entry in (args_node.get("game") or []):
+                if isinstance(entry, str):
+                    game_items.append(entry)
+                elif isinstance(entry, dict) and "value" in entry and is_allowed_by_rules(entry.get("rules", [])):
+                    val = entry.get("value")
+                    if isinstance(val, list):
+                        game_items.extend(str(x) for x in val)
+                    elif isinstance(val, str):
+                        game_items.append(val)
+        elif isinstance(node.get("minecraftArguments"), str):
+            game_items.extend(node["minecraftArguments"].split())
+
+        for i, arg in enumerate(jvm_items):
+            if arg.startswith("-javaagent:"):
+                agent_spec = arg[len("-javaagent:"):]
+                # Trim optional '=args' after .jar/.zip
+                jar_idx = agent_spec.lower().find(".jar=")
+                if jar_idx >= 0:
+                    agent_spec = agent_spec[: jar_idx + 4]
+                elif "=" in agent_spec and not Path(agent_spec).exists():
+                    agent_spec = agent_spec.split("=", 1)[0]
+                _add_path_token(agent_spec)
+            elif "${library_directory}/" in arg or "${libraries_directory}/" in arg:
+                cleaned = arg.replace("${classpath_separator}", os.pathsep)
+                for seg in cleaned.split(os.pathsep):
+                    if "${library_directory}" in seg or "${libraries_directory}" in seg:
+                        _add_path_token(seg)
+
+        for i, arg in enumerate(game_items):
+            if arg.startswith("--fml.") and i + 1 < len(game_items):
+                fml_vals[arg[len("--fml."):]] = str(game_items[i + 1]).strip()
+
+    mc_v = fml_vals.get("mcVersion", "")
+    mcp_v = fml_vals.get("mcpVersion", "") or fml_vals.get("neoFormVersion", "")
+    forge_v = fml_vals.get("forgeVersion", "")
+    nf_v = fml_vals.get("neoForgeVersion", "")
+    forge_grp = fml_vals.get("forgeGroup", "net.minecraftforge").replace(".", "/")
+    if mc_v and mcp_v:
+        used_lib_prefixes.add(f"net/minecraft/client/{mc_v}-{mcp_v}/")
+        used_lib_prefixes.add(f"de/oceanlabs/mcp/mcp_config/{mc_v}-{mcp_v}/")
+        used_lib_prefixes.add(f"net/neoforged/neoform/{mc_v}-{mcp_v}/")
+    elif mc_v and (forge_v or nf_v):
+        used_lib_prefixes.add(f"net/minecraft/client/{mc_v}-")
+        used_lib_prefixes.add(f"de/oceanlabs/mcp/mcp_config/{mc_v}-")
+        used_lib_prefixes.add(f"net/neoforged/neoform/{mc_v}-")
+    if mc_v and forge_v:
+        used_lib_prefixes.add(f"{forge_grp}/forge/{mc_v}-{forge_v}/")
+    if nf_v:
+        used_lib_prefixes.add(f"net/neoforged/neoforge/{nf_v}/")
+        if mc_v:
+            used_lib_prefixes.add(f"net/neoforged/forge/{mc_v}-{nf_v}/")
+
+
 def _clean_launcher_cache(log_callback=print):
     """Remove orphaned profile folders and obsolete token files from the .cache folder."""
     import re
-    cache_root = _root_dir / ".cache"
+    cache_root = ROOT_DIR / ".cache"
     if not cache_root.is_dir():
         return
     try:
@@ -155,7 +339,75 @@ def perform_garbage_collection(log_callback=print, progress_callback=None):
     if progress_callback:
         progress_callback(-1, "Indexing installed versions and dependencies...")
 
-    downloaded_versions = get_downloaded_versions()
+    def _safe_res(p: Path) -> str:
+        try:
+            return str(p.resolve()).lower()
+        except Exception:
+            return str(p).lower()
+
+    v_dir_key = _safe_res(versions_dir)
+    libs_dir_key = _safe_res(libs_dir)
+    assets_dir_key = _safe_res(assets_dir)
+    indexes_dir_key = _safe_res(indexes_dir)
+    java_dir_key = _safe_res(java_dir)
+
+    raw_downloaded_current = set(get_downloaded_versions())
+    hidden_deps_current = get_hidden_dependency_versions(downloaded_versions=raw_downloaded_current)
+    user_installed_current = raw_downloaded_current - hidden_deps_current
+
+    # Include kept versions from sibling profiles that share versions/, libraries/, assets/, or java/
+    profiles_cfg = (load_launcher_config() or {}).get("profiles") or {}
+    kept_versions_in_vdir: set[str] = set()
+    version_sources: list[tuple[set[str], list[Path], bool, bool, bool]] = []
+
+    if isinstance(profiles_cfg, dict) and profiles_cfg:
+        for pname in profiles_cfg.keys():
+            try:
+                p_vdir = get_dir("versions", profile_name=pname)
+                p_bdir = get_dir("base", profile_name=pname)
+                p_libs = get_dir("libraries", profile_name=pname)
+                p_assets = get_dir("assets", profile_name=pname)
+                p_indexes = get_dir("indexes", profile_name=pname)
+                p_java = get_dir("java", profile_name=pname)
+            except Exception:
+                continue
+
+            shares_v = (_safe_res(p_vdir) == v_dir_key)
+            shares_libs = (_safe_res(p_libs) == libs_dir_key)
+            shares_assets = (_safe_res(p_assets) == assets_dir_key or _safe_res(p_indexes) == indexes_dir_key)
+            shares_java = (_safe_res(p_java) == java_dir_key)
+            if not (shares_v or shares_libs or shares_assets or shares_java):
+                continue
+
+            p_raw = set(get_downloaded_versions(profile_name=pname))
+            p_hidden = get_hidden_dependency_versions(profile_name=pname, downloaded_versions=p_raw)
+            p_user = p_raw - p_hidden
+            p_kept = set(p_user)
+            for uv in p_user:
+                p_kept |= (collect_version_parent_ids(uv, profile_name=pname) & p_raw)
+            if shares_v:
+                kept_versions_in_vdir |= p_kept
+
+            p_search = [d for d in (p_vdir, p_bdir / "versions") if d.exists()]
+            if p_kept and p_search:
+                version_sources.append((p_kept, p_search, shares_libs, shares_assets, shares_java))
+
+    # Fallback / mocked-get_dir compatibility: ensure current active profile versions are always protected
+    current_kept = set(user_installed_current)
+    for uv in user_installed_current:
+        current_kept |= (collect_version_parent_ids(uv) & raw_downloaded_current)
+    if not kept_versions_in_vdir:
+        kept_versions_in_vdir = set(current_kept)
+    else:
+        kept_versions_in_vdir |= (current_kept - hidden_deps_current)
+        for uv in (current_kept - hidden_deps_current):
+            kept_versions_in_vdir |= (collect_version_parent_ids(uv) & raw_downloaded_current)
+
+    cur_search = [d for d in (versions_dir, base_dir / "versions") if d.exists()]
+    if current_kept and cur_search:
+        version_sources.append((current_kept, cur_search, True, True, True))
+
+    downloaded_versions = kept_versions_in_vdir
 
     files_to_delete = []
     dirs_to_delete = []
@@ -169,92 +421,101 @@ def perform_garbage_collection(log_callback=print, progress_callback=None):
                 progress_callback(-1, f"{label} ({len(files_to_delete) + len(dirs_to_delete)} items to delete)")
                 last_emit[0] = now
 
-    # 0. Clean up incomplete or orphaned version folders/files in versions_dir
+    # 0. Clean up incomplete or unreferenced dependency/orphaned version folders/files in versions_dir
     if versions_dir.exists():
         for item in list(versions_dir.iterdir()):
             if item.is_dir():
                 if item.name not in downloaded_versions:
-                    log_callback(f"[Garbage Collection] Removing incomplete version folder: {item.name}")
+                    log_callback(f"[Garbage Collection] Removing unused version folder: {item.name}")
                     _expand_dir_for_deletion(item, files_to_delete, dirs_to_delete, progress_callback, last_emit)
             elif item.is_file():
                 if item.name.endswith("-client.jar"):
                     v_name = item.name[:-len("-client.jar")]
                     if v_name not in downloaded_versions:
-                        log_callback(f"[Garbage Collection] Removing orphaned client jar: {item.name}")
+                        log_callback(f"[Garbage Collection] Removing unused client jar: {item.name}")
+                        files_to_delete.append((item.name, item))
+                elif item.name.endswith(".jar"):
+                    v_name = item.stem
+                    if v_name not in downloaded_versions:
+                        log_callback(f"[Garbage Collection] Removing unused version jar: {item.name}")
                         files_to_delete.append((item.name, item))
                 elif item.name.endswith(".json"):
                     v_name = item.stem
                     if v_name not in downloaded_versions:
-                        log_callback(f"[Garbage Collection] Removing orphaned version json: {item.name}")
+                        log_callback(f"[Garbage Collection] Removing unused version json: {item.name}")
                         files_to_delete.append((item.name, item))
             _maybe_emit_index("Indexing versions...")
 
-    # 1. Gather all required dependencies from still-downloaded versions
-    for v_id in downloaded_versions:
-        json_path = versions_dir / v_id / f"{v_id}.json"
-        if not json_path.exists():
-            alt_json = versions_dir / f"{v_id}.json"
-            if alt_json.exists():
-                json_path = alt_json
-            else:
+    # Clean stale dependency_versions references from launcher_config once pruned
+    if isinstance(profiles_cfg, dict) and profiles_cfg:
+        cfg_changed = False
+        full_cfg = load_launcher_config()
+        for pname, p_entry in (full_cfg.get("profiles") or {}).items():
+            if not isinstance(p_entry, dict):
+                continue
+            try:
+                if _safe_res(get_dir("versions", profile_name=pname)) != v_dir_key:
+                    continue
+            except Exception:
+                continue
+            deps = p_entry.get("dependency_versions")
+            if isinstance(deps, list):
+                new_deps = [d for d in deps if str(d) in downloaded_versions]
+                if new_deps != deps:
+                    p_entry["dependency_versions"] = new_deps
+                    cfg_changed = True
+        if cfg_changed:
+            try:
+                save_launcher_config(full_cfg)
+            except Exception:
+                pass
+
+    # 1. Gather all required dependencies from still-downloaded versions (walking inheritsFrom chains)
+    used_library_prefixes: set[str] = set()
+    seen_version_chains: set[tuple[str, str]] = set()
+    for kept_set, p_search, shares_libs, shares_assets, shares_java in version_sources:
+        search_key = "|".join(str(d) for d in p_search)
+        for v_id in kept_set:
+            if (search_key, v_id) in seen_version_chains:
+                continue
+            seen_version_chains.add((search_key, v_id))
+            chain = _load_version_chain_local(v_id, p_search)
+            if not chain:
                 continue
 
-        try:
-            with open(json_path, 'r', encoding='utf-8') as f:
-                v_info = json.load(f)
-        except Exception:
-            continue
+            # Resolve merged fields across inheritance chain (parent first -> child overrides)
+            merged_asset_index = None
+            merged_java_version = None
+            for node in chain:
+                if isinstance(node.get("assetIndex"), dict) and node["assetIndex"].get("id"):
+                    merged_asset_index = node["assetIndex"]
+                if isinstance(node.get("javaVersion"), dict) and node["javaVersion"].get("component"):
+                    merged_java_version = node["javaVersion"]
 
-        # Assets
-        asset_index_info = v_info.get('assetIndex') or {}
-        asset_id = asset_index_info.get('id', 'legacy')
-        used_asset_indexes.add(asset_id)
-        if asset_id == 'legacy' or asset_id == 'pre-1.6':
-            needs_legacy_resources = True
+            if shares_assets:
+                asset_id = (merged_asset_index or {}).get("id", "legacy")
+                used_asset_indexes.add(asset_id)
+                if asset_id in ("legacy", "pre-1.6"):
+                    needs_legacy_resources = True
+                for candidate_idx in (assets_dir / "indexes" / f"{asset_id}.json", indexes_dir / f"{asset_id}.json"):
+                    if candidate_idx.exists():
+                        try:
+                            with open(candidate_idx, 'r', encoding='utf-8') as f:
+                                idx_data = json.load(f)
+                                for obj_name, obj in idx_data.get('objects', {}).items():
+                                    used_asset_names.add(str(Path(obj_name).as_posix()))
+                                    h = obj.get('hash')
+                                    if h:
+                                        used_asset_objects.add(h)
+                        except Exception:
+                            pass
 
-        for candidate_idx in (assets_dir / "indexes" / f"{asset_id}.json", indexes_dir / f"{asset_id}.json"):
-            if candidate_idx.exists():
-                try:
-                    with open(candidate_idx, 'r', encoding='utf-8') as f:
-                        idx_data = json.load(f)
-                        for obj_name, obj in idx_data.get('objects', {}).items():
-                            used_asset_names.add(str(Path(obj_name).as_posix()))
-                            h = obj.get('hash')
-                            if h:
-                                used_asset_objects.add(h)
-                except Exception:
-                    pass
+            if shares_java:
+                component = (merged_java_version or {}).get("component", "jre-legacy")
+                used_java_components.add(component)
 
-        # Java Component
-        java_version = v_info.get('javaVersion', {})
-        component = java_version.get('component', 'jre-legacy')
-        used_java_components.add(component)
-
-        # Libraries
-        for lib in v_info.get('libraries', []):
-            if not is_allowed_by_rules(lib.get('rules', [])):
-                continue
-
-            downloads_node = lib.get('downloads', {})
-            artifact = downloads_node.get('artifact', {})
-            path_str = artifact.get('path')
-            if path_str:
-                used_libraries.add(str(Path(path_str).as_posix()))
-
-            classifiers = downloads_node.get('classifiers', {})
-            for cls_key, cls_artifact in classifiers.items():
-                c_path = cls_artifact.get('path')
-                if c_path:
-                    used_libraries.add(str(Path(c_path).as_posix()))
-
-            if not artifact and not classifiers:
-                # Old format fallback
-                name_parts = lib.get('name', '').split(':')
-                if len(name_parts) >= 3:
-                    pkg, name, ver = name_parts[0], name_parts[1], name_parts[2]
-                    pkg_path = pkg.replace('.', '/')
-                    jar_name = f"{name}-{ver}.jar"
-                    used_libraries.add(f"{pkg_path}/{name}/{ver}/{jar_name}")
+            if shares_libs:
+                _extract_modloader_runtime_refs(chain, libs_dir, used_libraries, used_library_prefixes)
 
     # 2. Index unused files across all directories
 
@@ -339,13 +600,21 @@ def perform_garbage_collection(log_callback=print, progress_callback=None):
                     if 'natives' in rel_path.split('/') or rel_path.startswith('org/benf/cfr/'):
                         continue
 
+                    is_used = (
+                        rel_path in used_libraries
+                        or any(rel_path.startswith(pfx) for pfx in used_library_prefixes)
+                    )
                     if file.endswith('.jar') or file.endswith('.zip'):
-                        if rel_path not in used_libraries:
+                        if not is_used:
                             files_to_delete.append((file, file_path))
                             removed_libs += 1
                     elif file.endswith('.sha1'):
                         parent_jar_rel = rel_path[:-len('.sha1')]
-                        if parent_jar_rel not in used_libraries and not (root_path / file[:-len('.sha1')]).exists():
+                        parent_used = (
+                            parent_jar_rel in used_libraries
+                            or any(parent_jar_rel.startswith(pfx) for pfx in used_library_prefixes)
+                        )
+                        if not parent_used and not (root_path / file[:-len('.sha1')]).exists():
                             files_to_delete.append((file, file_path))
                 _maybe_emit_index("Indexing libraries...")
 

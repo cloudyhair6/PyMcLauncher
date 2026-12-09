@@ -144,6 +144,7 @@ from utils import (
     ensure_profile_links, sync_profile_mirror_links_back, get_profile_stats, rename_profile_in_config, duplicate_profile_in_config,
     make_install_queue_id, get_pending_install_queue, save_pending_install_queue, add_pending_install_items, remove_pending_install_items,
     make_latest_config_id, format_latest_config_label, format_latest_config_short_tag, get_downloaded_latest_configs, record_downloaded_latest_config,
+    get_explicit_downloaded_versions, get_hidden_dependency_versions, record_downloaded_explicit_version, record_downloaded_dependency_version,
     needs_first_time_setup, mark_first_time_setup_done, discover_external_installations,
 )
 
@@ -251,9 +252,126 @@ def get_pymclauncher_ico_path() -> Optional[Path]:
     return None
 
 
-def get_pymclauncher_icon() -> QIcon:
-    """Return the official PyMcLauncher QIcon using SVG with ICO fallback."""
+def _resolve_widget_dpr(widget=None) -> float:
+    """Resolve effective device pixel ratio for crisp icon rendering."""
+    dpr = 1.0
+    if widget is not None and hasattr(widget, "devicePixelRatioF"):
+        try:
+            dpr = max(dpr, float(widget.devicePixelRatioF() or 1.0))
+        except Exception:
+            pass
+    app = QApplication.instance()
+    if app is not None and hasattr(app, "devicePixelRatio"):
+        try:
+            dpr = max(dpr, float(app.devicePixelRatio() or 1.0))
+        except Exception:
+            pass
+    return dpr
+
+
+def _render_svg_pixmap(
+    svg_path: str,
+    width: int,
+    height: int,
+    widget=None,
+    scale: Optional[float] = None,
+) -> QPixmap:
+    """Render an SVG vector file sharply into a DPR-aware QPixmap preserving aspect ratio."""
+    path_str = str(svg_path or "")
+    if not path_str or not os.path.exists(path_str) or width <= 0 or height <= 0:
+        return QPixmap()
+
+    dpr = _resolve_widget_dpr(widget)
+    effective_scale = float(scale) if scale is not None else dpr
+    px_w = max(1, int(width * effective_scale + 0.5))
+    px_h = max(1, int(height * effective_scale + 0.5))
+
+    try:
+        from PyQt6.QtSvg import QSvgRenderer
+
+        renderer = QSvgRenderer(path_str)
+        if renderer.isValid():
+            default_sz = renderer.defaultSize()
+            if default_sz.isValid() and default_sz.width() > 0 and default_sz.height() > 0:
+                src_w, src_h = float(default_sz.width()), float(default_sz.height())
+            else:
+                vb = renderer.viewBoxF()
+                src_w = float(vb.width()) if vb.width() > 0 else float(width)
+                src_h = float(vb.height()) if vb.height() > 0 else float(height)
+            ratio = min(px_w / src_w, px_h / src_h)
+            draw_w = src_w * ratio
+            draw_h = src_h * ratio
+            target_rect = QtCore.QRectF(
+                (px_w - draw_w) / 2.0,
+                (px_h - draw_h) / 2.0,
+                draw_w,
+                draw_h,
+            )
+
+            pix = QPixmap(px_w, px_h)
+            pix.fill(Qt.GlobalColor.transparent)
+            painter = QPainter(pix)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            renderer.render(painter, target_rect)
+            painter.end()
+            pix.setDevicePixelRatio(effective_scale)
+            return pix
+    except Exception:
+        pass
+
+    fallback = QPixmap(path_str)
+    if not fallback.isNull():
+        scaled = fallback.scaled(
+            px_w,
+            px_h,
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        scaled.setDevicePixelRatio(effective_scale)
+        return scaled
+    return QPixmap()
+
+
+def _load_svg_icon(
+    svg_path: str,
+    sizes=(16, 20, 24, 32, 48, 64, 128, 256),
+    fallback_path: Optional[str] = None,
+) -> QIcon:
+    """Build a multi-resolution QIcon rendered cleanly from an SVG with optional fallback file."""
     icon = QIcon()
+    path_str = str(svg_path or "")
+    if path_str and os.path.exists(path_str) and os.path.getsize(path_str) > 0:
+        for sz in sizes:
+            pix = _render_svg_pixmap(path_str, sz, sz, scale=1.0)
+            if not pix.isNull():
+                icon.addPixmap(pix)
+        if icon.isNull():
+            icon.addFile(path_str)
+
+    if icon.isNull() and fallback_path:
+        fb_str = str(fallback_path)
+        if os.path.exists(fb_str):
+            icon.addFile(fb_str)
+    return icon
+
+
+def _get_themed_svg_path(light_rel: str, dark_rel: str, is_dark: Optional[bool] = None) -> str:
+    """Resolve light or dark SVG asset path with automatic fallback if one variant is absent."""
+    dark_mode = get_effective_is_dark() if is_dark is None else bool(is_dark)
+    ordered = (dark_rel, light_rel) if dark_mode else (light_rel, dark_rel)
+    first_candidate = ""
+    for rel in ordered:
+        cand = get_image_path(rel)
+        if not first_candidate:
+            first_candidate = cand
+        if os.path.exists(cand) and os.path.getsize(cand) > 0:
+            return cand
+    return first_candidate
+
+
+def get_pymclauncher_icon() -> QIcon:
+    """Return the official PyMcLauncher QIcon using multi-resolution SVG with ICO fallback."""
     svg_candidates = [
         _root_dir / "images" / "icon" / "PyMcLauncher.svg",
     ]
@@ -261,14 +379,15 @@ def get_pymclauncher_icon() -> QIcon:
         svg_candidates.append(Path(get_image_path("icon/PyMcLauncher.svg")))
     except Exception:
         pass
+    chosen_svg = ""
     for svg_path in svg_candidates:
         if svg_path.exists() and svg_path.stat().st_size > 0:
-            icon.addFile(str(svg_path))
+            chosen_svg = str(svg_path)
             break
 
     ico_path = get_pymclauncher_ico_path()
-    if ico_path and ico_path.exists():
-        icon.addFile(str(ico_path))
+    ico_fb = str(ico_path) if (ico_path and ico_path.exists()) else None
+    icon = _load_svg_icon(chosen_svg, fallback_path=ico_fb)
 
     if icon.isNull():
         fallback_ico = ensure_default_minecraft_ico()
@@ -332,7 +451,10 @@ def image_to_ico(source_path: str, ico_name: str) -> Optional[Path]:
         official_ico = get_pymclauncher_ico_path()
         if official_ico and official_ico.exists():
             return _persist_ico_path(official_ico, "PyMcLauncher")
-    img = QImage(str(src))
+    if src.suffix.lower() == ".svg":
+        img = _render_svg_pixmap(str(src), 64, 64, scale=1.0).toImage()
+    else:
+        img = QImage(str(src))
     if img.isNull():
         return ensure_default_minecraft_ico()
     out_ico = _get_cache_root() / "icons" / f"{safe_stem}.ico"
@@ -936,15 +1058,31 @@ class CreateShortcutDialog(QDialog):
                 self.icon_source_lbl.setText("Default PyMcLauncher Icon")
 
         if src and Path(src).exists():
-            pix = QPixmap(str(src))
+            if Path(src).suffix.lower() == ".svg":
+                pix = _render_svg_pixmap(str(src), 32, 32, widget=self.icon_preview_lbl)
+            else:
+                raw_pix = QPixmap(str(src))
+                if raw_pix.isNull():
+                    pix = QPixmap()
+                else:
+                    dpr = _resolve_widget_dpr(self.icon_preview_lbl)
+                    px_sz = max(1, int(32 * dpr + 0.5))
+                    pix = raw_pix.scaled(
+                        px_sz,
+                        px_sz,
+                        Qt.AspectRatioMode.KeepAspectRatio,
+                        Qt.TransformationMode.SmoothTransformation,
+                    )
+                    pix.setDevicePixelRatio(dpr)
             if not pix.isNull():
-                self.icon_preview_lbl.setPixmap(
-                    pix.scaled(32, 32, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.FastTransformation)
-                )
+                self.icon_preview_lbl.setPixmap(pix)
                 return
         if self._uses_default_launcher_icon():
-            pix = get_pymclauncher_icon().pixmap(32, 32)
+            dpr = _resolve_widget_dpr(self.icon_preview_lbl)
+            px_sz = max(1, int(32 * dpr + 0.5))
+            pix = get_pymclauncher_icon().pixmap(px_sz, px_sz)
             if not pix.isNull():
+                pix.setDevicePixelRatio(dpr)
                 self.icon_preview_lbl.setPixmap(pix)
 
     def _on_create_clicked(self):
@@ -3144,18 +3282,22 @@ class ProfilesManagerTab(QWidget):
 
     def _refresh_versions_list(self, pname: str, is_isolated: bool):
         self.versions_list_widget.clear()
-        vers = sorted(get_downloaded_versions(profile_name=pname))
+        info = collect_profile_installed_info(pname)
+        by_id = info.get("by_id") or {}
+        vers = sorted(by_id.keys())
         dyn_tags: Dict[str, list[str]] = {}
-        for cfg_entry in get_downloaded_latest_configs(profile_name=pname, downloaded_versions=set(vers)):
+        raw_dl = set(get_downloaded_versions(profile_name=pname))
+        for cfg_entry in get_downloaded_latest_configs(profile_name=pname, downloaded_versions=raw_dl):
             rver = str(cfg_entry.get("resolved_version") or "")
             if rver:
                 dyn_tags.setdefault(rver, []).append(format_latest_config_short_tag(cfg_entry))
+        loader_names = {item["id"]: item["name"] for item in getattr(self.launcher_gui, "_loaders", [])}
         prof_v_dir = get_dir("base", profile_name=pname) / "versions"
         for vid in vers:
             is_local = (prof_v_dir / vid).is_dir() or (prof_v_dir / f"{vid}.json").is_file()
             tag = "Profile-Only" if (is_isolated or is_local) else "Shared"
-            lid, _mc, _b = download_mod_loaders.detect_version_loader(vid, None)
-            ldr_tag = "Vanilla" if lid == "none" else lid.capitalize()
+            lid, _mc, _b = by_id.get(vid) or download_mod_loaders.detect_version_loader(vid, None)
+            ldr_tag = "Vanilla" if lid == "none" else (loader_names.get(lid) or lid.replace("_", " ").title())
             cfg_parts = dyn_tags.get(vid) or []
             meta_parts = [ldr_tag] + cfg_parts + [tag]
             it = QListWidgetItem(f"{vid} ({' | '.join(meta_parts)})")
@@ -5423,15 +5565,14 @@ class ProfileBannerWidget(QWidget):
         mc_name.setFont(QFont("Segoe UI", 12, QFont.Weight.Bold))
         mc_name_layout.addWidget(mc_name)
 
-        from PyQt6.QtGui import QPixmap
-        import os
         mc_logo_path = get_image_path("minecraft-logo-svg-vector.svg")
         if os.path.exists(mc_logo_path):
             mc_logo = QLabel()
-            mc_logo_pix = QPixmap(mc_logo_path)
+            mc_logo.setFixedSize(32, 32)
+            mc_logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            mc_logo_pix = _render_svg_pixmap(mc_logo_path, 32, 32, widget=mc_logo)
             if not mc_logo_pix.isNull():
-                mc_logo_pix = mc_logo_pix.scaled(32, 32, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-            mc_logo.setPixmap(mc_logo_pix)
+                mc_logo.setPixmap(mc_logo_pix)
             mc_name_layout.addWidget(mc_logo)
 
         java_layout.addLayout(mc_name_layout)
@@ -5467,14 +5608,11 @@ class ProfileBannerWidget(QWidget):
         gt_row = QHBoxLayout()
         gt_row.setAlignment(Qt.AlignmentFlag.AlignRight)
         gt_row.setSpacing(4)
-        xbox_icon_path = get_image_path("icons8-xbox-24.svg")
-        if os.path.exists(xbox_icon_path):
-            xbox_logo = QLabel()
-            xbox_logo_pix = QPixmap(xbox_icon_path)
-            if not xbox_logo_pix.isNull():
-                xbox_logo_pix = xbox_logo_pix.scaled(18, 18, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-            xbox_logo.setPixmap(xbox_logo_pix)
-            gt_row.addWidget(xbox_logo)
+        self.xbox_logo = QLabel()
+        self.xbox_logo.setFixedSize(18, 18)
+        self.xbox_logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.xbox_logo.setVisible(False)
+        gt_row.addWidget(self.xbox_logo)
 
         xbox_name = QLabel(auth_data.get('xbox_gamertag', ''))
         xbox_name.setFont(QFont("Segoe UI", 12))
@@ -5484,21 +5622,20 @@ class ProfileBannerWidget(QWidget):
         gs_row = QHBoxLayout()
         gs_row.setAlignment(Qt.AlignmentFlag.AlignRight)
         gs_row.setSpacing(4)
+        self.gs_logo = None
         gamerscore_val = auth_data.get('xbox_gamerscore')
         if gamerscore_val:
-            gamerscore_icon_path = get_image_path("xbox-gamerscore.svg")
-            if os.path.exists(gamerscore_icon_path):
-                gs_logo = QLabel()
-                gs_logo_pix = QPixmap(gamerscore_icon_path)
-                if not gs_logo_pix.isNull():
-                    gs_logo_pix = gs_logo_pix.scaled(14, 14, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-                gs_logo.setPixmap(gs_logo_pix)
-                gs_row.addWidget(gs_logo)
+            self.gs_logo = QLabel()
+            self.gs_logo.setFixedSize(14, 14)
+            self.gs_logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.gs_logo.setVisible(False)
+            gs_row.addWidget(self.gs_logo)
             
             self.gs_label = QLabel(gamerscore_val)
             self.gs_label.setFont(QFont("Segoe UI", 10))
             gs_row.addWidget(self.gs_label)
             xbox_info_layout.addLayout(gs_row)
+        self._refresh_theme_icons(get_effective_is_dark())
             
         presence = auth_data.get('xbox_presence_state', 'Offline')
         
@@ -5574,6 +5711,36 @@ class ProfileBannerWidget(QWidget):
         self._skin_loaded = True
         self.web_view.load(base_url)
 
+    def _set_themed_svg_label(self, label: Optional[QLabel], light_rel: str, dark_rel: str, width: int, height: int, is_dark: bool):
+        if label is None:
+            return
+        icon_path = _get_themed_svg_path(light_rel, dark_rel, is_dark=is_dark)
+        pix = _render_svg_pixmap(icon_path, width, height, widget=label) if os.path.exists(icon_path) else QPixmap()
+        if not pix.isNull():
+            label.setPixmap(pix)
+            label.setVisible(True)
+        else:
+            label.clear()
+            label.setVisible(False)
+
+    def _refresh_theme_icons(self, is_dark: bool):
+        self._set_themed_svg_label(
+            getattr(self, "xbox_logo", None),
+            "icons8-xbox-24.svg",
+            "icons8-xbox-24-white.svg",
+            18,
+            18,
+            is_dark,
+        )
+        self._set_themed_svg_label(
+            getattr(self, "gs_logo", None),
+            "xbox-gamerscore.svg",
+            "xbox-gamerscore-white.svg",
+            14,
+            14,
+            is_dark,
+        )
+
     def apply_theme(self, is_dark: bool):
         secondary = "#b0b0b0" if is_dark else "#666666"
         presence_color = "#c0c0c0" if is_dark else "#555555"
@@ -5583,6 +5750,7 @@ class ProfileBannerWidget(QWidget):
             self.gs_label.setStyleSheet(f"color: {secondary};")
         if getattr(self, "status_label_text", None):
             self.status_label_text.setStyleSheet(f"color: {presence_color};")
+        self._refresh_theme_icons(is_dark)
 
         bg_hex = get_theme_window_bg_hex(is_dark)
         if getattr(self, "web_view", None) and self.web_view.page():
@@ -6078,8 +6246,8 @@ class WindowsLinkedAccountsDialog(QDialog):
         self.list_widget.itemDoubleClicked.connect(lambda _: self.login_with_selected())
         layout.addWidget(self.list_widget, stretch=1)
 
-        ms_icon_path = get_image_path("icons8-xbox-24.svg")
-        default_icon = QIcon(ms_icon_path) if os.path.exists(ms_icon_path) else QIcon()
+        ms_icon_path = _get_themed_svg_path("icons8-xbox-24.svg", "icons8-xbox-24-white.svg")
+        default_icon = _load_svg_icon(ms_icon_path) if os.path.exists(ms_icon_path) else QIcon()
 
         for acc in self.linked_accounts:
             email = acc.get("email", "")
@@ -6193,7 +6361,7 @@ class DownloadPipelineWorker(QtCore.QThread):
     log_sig = QtCore.pyqtSignal(str)
     done_sig = QtCore.pyqtSignal(bool, object, str)
 
-    def __init__(self, version, auth_data, is_offline, is_trial, dev_mode, quick_play, skip_verification, parent=None):
+    def __init__(self, version, auth_data, is_offline, is_trial, dev_mode, quick_play, skip_verification, step_offset=0, profile_name=None, parent=None):
         super().__init__(parent)
         self.version = version
         self.auth_data = auth_data or {}
@@ -6202,26 +6370,29 @@ class DownloadPipelineWorker(QtCore.QThread):
         self.dev_mode = dev_mode
         self.quick_play = quick_play
         self.skip_verification = skip_verification
+        self.step_offset = max(0, int(step_offset or 0))
+        self.profile_name = profile_name
         self._is_cancelled = False
 
     def cancel(self):
         self._is_cancelled = True
 
-    def _is_version_files_complete(self) -> bool:
+    @staticmethod
+    def is_version_files_complete(version: str) -> bool:
         """Verify locally that the client JAR, Java runtime, asset index, and libraries exist on disk."""
         try:
             from utils import get_version_json, is_allowed_by_rules
-            v_json = get_version_json(self.version, resolve_inheritance=True)
+            v_json = get_version_json(version, resolve_inheritance=True)
             if not isinstance(v_json, dict):
                 return False
 
             # 1. Game JAR (handles inherited parent vanilla JAR & custom modded JAR)
             v_dir = get_dir("versions")
-            jar_ver = v_json.get("_jar_version_id") or v_json.get("jar") or self.version
+            jar_ver = v_json.get("_jar_version_id") or v_json.get("jar") or version
             jar_ok = any(
                 (p.is_file() and p.stat().st_size > 0)
                 for p in (
-                    v_dir / self.version / f"{self.version}.jar",
+                    v_dir / version / f"{version}.jar",
                     v_dir / f"{jar_ver}-client.jar",
                     v_dir / f"{jar_ver}.jar",
                     v_dir / str(jar_ver) / f"{jar_ver}.jar",
@@ -6280,8 +6451,30 @@ class DownloadPipelineWorker(QtCore.QThread):
         except Exception:
             return False
 
+    @classmethod
+    def estimate_step_count(
+        cls,
+        version: str,
+        is_offline: bool,
+        dev_mode: bool,
+        skip_verification: bool,
+        include_auth: bool = False,
+        step_offset: int = 0,
+    ) -> int:
+        is_downloaded = version in get_downloaded_versions()
+        can_skip = is_downloaded and (skip_verification or is_offline) and not dev_mode
+        if can_skip and not is_offline:
+            can_skip = cls.is_version_files_complete(version)
+        dl_steps = 0 if can_skip else (6 if dev_mode else 4)
+        return max(1, int(step_offset or 0) + (1 if include_auth else 0) + dl_steps + 1)
+
+    def _is_version_files_complete(self) -> bool:
+        return self.is_version_files_complete(self.version)
+
     def run(self):
         try:
+            target_pname = self.profile_name or get_active_profile_name()
+            pre_visible_versions = set(get_downloaded_versions(profile_name=target_pname))
             is_downloaded = self.version in get_downloaded_versions()
             can_skip = is_downloaded and (self.skip_verification or self.is_offline) and not self.dev_mode
             if can_skip and not self.is_offline:
@@ -6323,8 +6516,8 @@ class DownloadPipelineWorker(QtCore.QThread):
                     lambda: download_assets.download_assets(self.version, json_mode=True, is_dev_mode=self.dev_mode)
                 ))
 
-            total_steps = len(steps) + 1  # +1 for launching game
-            current_step_info = ["", 1]
+            total_steps = self.step_offset + len(steps) + 1  # +1 for launching game
+            current_step_info = ["", self.step_offset + 1]
 
             def on_redirect_line(line: str):
                 line = line.strip()
@@ -6360,7 +6553,7 @@ class DownloadPipelineWorker(QtCore.QThread):
                         self.done_sig.emit(False, None, "Launch sequence cancelled.")
                         return
 
-                    step_num = idx + 1
+                    step_num = self.step_offset + idx + 1
                     current_step_info[0] = step_name
                     current_step_info[1] = step_num
 
@@ -6383,6 +6576,18 @@ class DownloadPipelineWorker(QtCore.QThread):
             if self._is_cancelled:
                 self.done_sig.emit(False, None, "Launch sequence cancelled.")
                 return
+
+            # Mark any newly downloaded base/parent vanilla versions as hidden dependencies of modded versions
+            try:
+                for parent_id in collect_version_parent_ids(self.version):
+                    if parent_id and parent_id != self.version:
+                        record_downloaded_dependency_version(
+                            target_pname,
+                            parent_id,
+                            preserve_if_existing=(parent_id in pre_visible_versions),
+                        )
+            except Exception:
+                pass
 
             # Prepare launch command
             launch_step_num = total_steps
@@ -6746,10 +6951,15 @@ _DYNAMIC_LATEST_OPTIONS = [
 ]
 
 
-def collect_profile_installed_info(profile_name: Optional[str] = None) -> Dict:
+def collect_profile_installed_info(profile_name: Optional[str] = None, include_dependencies: bool = False) -> Dict:
     """Scan downloaded versions for profile_name and index them by loader and concrete version ID."""
     with profile_context(profile_name):
-        downloaded = set(get_downloaded_versions(profile_name=profile_name))
+        raw_downloaded = set(get_downloaded_versions(profile_name=profile_name))
+        if include_dependencies:
+            downloaded = raw_downloaded
+        else:
+            hidden_deps = get_hidden_dependency_versions(profile_name=profile_name, downloaded_versions=raw_downloaded)
+            downloaded = raw_downloaded - hidden_deps
         by_loader: Dict[str, Dict] = {}
         by_id: Dict[str, tuple] = {}
         search_dirs: List[Path] = []
@@ -6820,6 +7030,8 @@ def build_downloaded_version_combo_items(
     info = installed_info if isinstance(installed_info, dict) else collect_profile_installed_info(profile_name)
     by_id = info.get("by_id") or {}
     dl_set = set(by_id.keys())
+    raw_dl_set = dl_set | set(get_downloaded_versions(profile_name=profile_name))
+    explicit_vers = get_explicit_downloaded_versions(profile_name=profile_name)
 
     names = dict(loader_names or {})
     if not names:
@@ -6831,11 +7043,15 @@ def build_downloaded_version_combo_items(
     mojang_order = {v_id: i for i, (v_id, _, _) in enumerate(avail)}
 
     entries: List[tuple[str, str, bool]] = []
+    covered_by_dyn: set[str] = set()
     # 1. Recorded downloaded dynamic ('Latest ...' / loader channel) configurations first
-    for cfg_entry in get_downloaded_latest_configs(profile_name=profile_name, downloaded_versions=dl_set):
+    for cfg_entry in get_downloaded_latest_configs(profile_name=profile_name, downloaded_versions=raw_dl_set):
         tid = str(cfg_entry.get("target_id") or "").strip()
         if not tid:
             continue
+        rver = str(cfg_entry.get("resolved_version") or "").strip()
+        if rver:
+            covered_by_dyn.add(rver)
         disp = format_latest_config_label(
             cfg_entry,
             loader_names=names,
@@ -6844,7 +7060,7 @@ def build_downloaded_version_combo_items(
         )
         entries.append((disp, tid, True))
 
-    # 2. Concrete downloaded versions on disk (modded first, then Mojang manifest order)
+    # 2. Concrete downloaded versions on disk (hide versions owned solely by dynamic Latest configs)
     sorted_ids = sorted(
         by_id.keys(),
         key=lambda vid: (
@@ -6854,6 +7070,8 @@ def build_downloaded_version_combo_items(
         ),
     )
     for v_id in sorted_ids:
+        if v_id in covered_by_dyn and v_id not in explicit_vers:
+            continue
         lid, _mc_ver, _build = by_id[v_id]
         ldr_label = names.get(lid, "Vanilla")
         if lid == "none" and v_id in type_lookup:
@@ -7101,10 +7319,20 @@ class _BatchInstallWorker(QtCore.QThread):
     item_finished = QtCore.pyqtSignal(str, bool, str, str)         # item_id, ok, installed_ver_id, msg
     all_finished = QtCore.pyqtSignal(int, int, str, str)           # ok_count, fail_count, launch_profile, launch_ver_id
 
-    def __init__(self, items: List[Dict], dev_mode: bool = False, parent=None):
+    @classmethod
+    def count_total_steps(cls, items: List[Dict], dev_mode: bool = False) -> int:
+        total = 0
+        for item in (items or []):
+            lid = str(item.get("loader_id") or "none").lower()
+            total += 4 + (1 if lid != "none" else 0) + (2 if dev_mode else 0)
+        return max(1, total)
+
+    def __init__(self, items: List[Dict], dev_mode: bool = False, step_offset: int = 0, post_steps: int = 0, parent=None):
         super().__init__(parent)
         self.items = [dict(x) for x in (items or [])]
         self.dev_mode = bool(dev_mode)
+        self.step_offset = max(0, int(step_offset or 0))
+        self.post_steps = max(0, int(post_steps or 0))
         self._cancelled = False
         self.last_recorded_by_profile: Dict[str, str] = {}
 
@@ -7123,17 +7351,12 @@ class _BatchInstallWorker(QtCore.QThread):
         launch_ver = ""
 
         # Count total sub-steps across items for accurate bottom step bar
-        item_step_counts = []
-        for item in self.items:
-            lid = str(item.get("loader_id") or "none").lower()
-            base_s = 4  # Java, Client, Libraries, Assets
-            if lid != "none":
-                base_s += 1  # Mod Loader
-            if self.dev_mode:
-                base_s += 2  # Source resources + decompile
-            item_step_counts.append(base_s)
-        total_steps = max(1, sum(item_step_counts))
-        global_step_idx = 0
+        item_step_counts = [
+            4 + (1 if str(item.get("loader_id") or "none").lower() != "none" else 0) + (2 if self.dev_mode else 0)
+            for item in self.items
+        ]
+        total_steps = max(1, self.step_offset + sum(item_step_counts) + self.post_steps)
+        global_step_idx = self.step_offset
 
         for idx, item in enumerate(self.items):
             if self._cancelled:
@@ -7186,6 +7409,13 @@ class _BatchInstallWorker(QtCore.QThread):
                 orig_mc_spec = raw_mc
                 orig_build_spec = str((build_entry or {}).get("version") or "")
                 with profile_context(pname):
+                    existing_disk_before = set(get_downloaded_versions(profile_name=pname))
+                    existing_hidden_before = get_hidden_dependency_versions(profile_name=pname, downloaded_versions=existing_disk_before)
+                    existing_visible_before = existing_disk_before - existing_hidden_before
+                    existing_dyn_resolved_before = {
+                        str(c.get("resolved_version") or "").strip()
+                        for c in get_downloaded_latest_configs(profile_name=pname, downloaded_versions=existing_disk_before)
+                    }
                     if loader_id != "none" and raw_mc in ("latest", "latest-release", "latest-snapshot"):
                         compat = download_mod_loaders.get_minecraft_versions_for_loader(
                             loader_id, include_snapshots=(raw_mc == "latest-snapshot"), refresh=False
@@ -7300,10 +7530,12 @@ class _BatchInstallWorker(QtCore.QThread):
                     _emit_step_prog(cur_s, "Assets", 100.0, f"[{pname}] Installed {installed_id}")
 
                 ok_count += 1
-                cfg_snap = load_launcher_config()
-                prof_cfg = (cfg_snap.get("profiles") or {}).get(pname) or {}
-                if isinstance(prof_cfg, dict) and prof_cfg.get("single_version_only"):
-                    enforce_single_version_for_profile(pname, keep_version_id=installed_id)
+                if loader_id != "none" and mc_ver and mc_ver != installed_id:
+                    record_downloaded_dependency_version(
+                        pname,
+                        mc_ver,
+                        preserve_if_existing=(mc_ver in existing_visible_before),
+                    )
                 rec_tid = record_downloaded_latest_config(
                     pname,
                     loader_id,
@@ -7312,6 +7544,15 @@ class _BatchInstallWorker(QtCore.QThread):
                     mc_ver,
                     installed_id,
                 )
+                if rec_tid:
+                    if installed_id in existing_visible_before and installed_id not in existing_dyn_resolved_before:
+                        record_downloaded_explicit_version(pname, installed_id)
+                else:
+                    record_downloaded_explicit_version(pname, installed_id)
+                cfg_snap = load_launcher_config()
+                prof_cfg = (cfg_snap.get("profiles") or {}).get(pname) or {}
+                if isinstance(prof_cfg, dict) and prof_cfg.get("single_version_only"):
+                    enforce_single_version_for_profile(pname, keep_version_id=installed_id)
                 self.last_recorded_by_profile[pname] = rec_tid or installed_id
                 if item_mode == "launch" or not launch_ver:
                     launch_profile = pname
@@ -7319,7 +7560,7 @@ class _BatchInstallWorker(QtCore.QThread):
                 self.item_finished.emit(qid, True, installed_id, f"Installed {installed_id} (Java, Client, Libraries, Assets)")
             except Exception as e:
                 fail_count += 1
-                global_step_idx = max(global_step_idx, sum(item_step_counts[: idx + 1]))
+                global_step_idx = max(global_step_idx, self.step_offset + sum(item_step_counts[: idx + 1]))
                 self.log_sig.emit(f"[Error] {e}")
                 self.item_finished.emit(qid, False, "", str(e))
 
@@ -8311,6 +8552,48 @@ class LauncherGUI(QMainWindow):
             or getattr(self, "_shortcut_launch_pending", False)
         )
 
+    def _apply_step_progress(self, current_step: int, total_steps: int, step_name: str, task_percent: float, status_str: str):
+        tot = max(1, int(total_steps))
+        cur = max(1, min(tot, int(current_step)))
+        pct_task = max(0.0, min(100.0, float(task_percent)))
+        base_percent = ((cur - 1) / tot) * 100.0
+        added_percent = (pct_task / 100.0) * (100.0 / tot)
+        overall = int(max(0, min(100, round(base_percent + added_percent))))
+        if getattr(self, "_monotonic_progress_active", False):
+            overall = max(int(getattr(self, "_max_launch_pct", 0)), overall)
+            self._max_launch_pct = overall
+        self.step_progress_bar.setVisible(True)
+        self.step_progress_bar.setRange(0, 100)
+        self.step_progress_bar.setValue(overall)
+        self.step_progress_bar.setFormat(f"Step {cur}/{tot} - %p%")
+        self.task_progress_bar.setVisible(True)
+        self.task_progress_bar.setRange(0, 100)
+        self.task_progress_bar.setValue(int(round(pct_task)))
+        self.task_progress_bar.setFormat("Current Task: %p%")
+        if status_str:
+            self.status_label.setText(status_str)
+
+    def _update_auth_progress(self, sub_pct: float, task_msg: str = ""):
+        clamped_sub = max(float(getattr(self, "_auth_sub_pct", 0.0)), max(0.0, min(100.0, float(sub_pct))))
+        self._auth_sub_pct = clamped_sub
+        if getattr(self, "_auth_from_launch", False):
+            auth_step = 1 + int(getattr(self, "_launch_step_offset", 0))
+            total_steps = max(auth_step + 1, int(getattr(self, "_launch_total_steps", 6)))
+            self._apply_step_progress(auth_step, total_steps, "Authentication", clamped_sub, task_msg)
+            return
+        pct_int = int(round(clamped_sub))
+        if getattr(self, "_monotonic_progress_active", False):
+            pct_int = max(int(getattr(self, "_max_launch_pct", 0)), pct_int)
+            self._max_launch_pct = pct_int
+        self.task_progress_bar.setVisible(False)
+        self.step_progress_bar.setVisible(True)
+        self.step_progress_bar.setRange(0, 100)
+        self.step_progress_bar.setValue(pct_int)
+        fmt_msg = task_msg or "Authenticating with Microsoft..."
+        self.step_progress_bar.setFormat(f"{fmt_msg} (%p%)")
+        if task_msg:
+            self.status_label.setText(task_msg)
+
     def _is_external_minecraft_foreground(self) -> bool:
         """Return True if an external Minecraft game window currently has OS foreground focus (Windows)."""
         if os.name != "nt":
@@ -8757,10 +9040,12 @@ class LauncherGUI(QMainWindow):
     def _sync_version_combo_to_mc(self, mc_ver: str):
         if not mc_ver or not hasattr(self, "version_combo"):
             return
-        if mc_ver in ("latest-release", "latest-snapshot"):
-            target_mc = self._resolve_dynamic_mc_from_list(mc_ver)
-            mc_ver = target_mc or mc_ver
         idx = self.version_combo.findData(mc_ver)
+        if idx < 0 and mc_ver in ("latest-release", "latest-snapshot"):
+            target_mc = self._resolve_dynamic_mc_from_list(mc_ver)
+            if target_mc:
+                mc_ver = target_mc
+                idx = self.version_combo.findData(mc_ver)
         if idx >= 0:
             self._selected_left_mc = None
             if self.version_combo.currentIndex() != idx:
@@ -9653,6 +9938,7 @@ class LauncherGUI(QMainWindow):
         selected_win_acc: Optional[dict] = None,
         force_popup: bool = False,
         preserve_force_new: Optional[bool] = None,
+        reset_progress: bool = True,
     ):
         import uuid as _uuid
         self.clear_progress_error()
@@ -9664,22 +9950,26 @@ class LauncherGUI(QMainWindow):
         self._login_succeeded = False
         self._browser_auth_done = False
         self._pending_login_hint = selected_win_acc.get("email") if isinstance(selected_win_acc, dict) else None
+        if reset_progress:
+            self._auth_sub_pct = 0.0
+            if not getattr(self, "_monotonic_progress_active", False):
+                self._monotonic_progress_active = True
+                self._max_launch_pct = 0
 
         if from_launch:
             self.set_progress_visible(True)
-            self.status_label.setText("[1/6] Authenticating with Microsoft...")
-            self.step_progress_bar.setRange(0, 100)
-            self.step_progress_bar.setValue(0)
-            self.step_progress_bar.setFormat("Step 1/6 - Authentication")
-            self.task_progress_bar.setRange(0, 0)
-            self.task_progress_bar.setFormat("Current Task: %p%")
+            auth_step = 1 + int(getattr(self, "_launch_step_offset", 0))
+            tot_steps = max(auth_step + 1, int(getattr(self, "_launch_total_steps", 6)))
+            self._update_auth_progress(
+                5.0 if reset_progress else 15.0,
+                f"[{auth_step}/{tot_steps}] Authenticating with Microsoft...",
+            )
+            self.update_ui_state()
         else:
-            self.task_progress_bar.setVisible(False)
-            self.status_label.setText("Authenticating with Microsoft...")
-            self.step_progress_bar.setRange(0, 100)
-            self.step_progress_bar.setValue(20)
-            self.step_progress_bar.setFormat("Authenticating with Microsoft... (%p%)")
-            self.step_progress_bar.setVisible(True)
+            self._update_auth_progress(
+                20.0 if reset_progress else 25.0,
+                "Authenticating with Microsoft...",
+            )
             self.update_ui_state()
 
         accounts = load_accounts() or {}
@@ -9731,14 +10021,13 @@ class LauncherGUI(QMainWindow):
 
     def do_login(self):
         self.clear_progress_error()
-        self.task_progress_bar.setVisible(False)
-        self.step_progress_bar.setVisible(True)
-        self.step_progress_bar.setRange(0, 100)
-        self.step_progress_bar.setValue(5)
-        self.step_progress_bar.setFormat("Starting sign-in... (%p%)")
-        self.status_label.setText("Starting sign-in...")
+        self._auth_sub_pct = 0.0
+        self._max_launch_pct = 0
+        self._monotonic_progress_active = True
+        self._auth_from_launch = False
+        self._update_auth_progress(5.0, "Starting sign-in...")
         QApplication.processEvents()
-        self._begin_auth_flow(from_launch=False)
+        self._begin_auth_flow(from_launch=False, reset_progress=False)
 
     def update_profile_banner(self):
         # Clear existing banner and immediately clear self.banner_widget reference
@@ -9748,7 +10037,12 @@ class LauncherGUI(QMainWindow):
         auth_data = get_auth_cache()
         if auth_data:
             def banner_progress(percent, msg):
-                if self._is_launch_or_auth_busy():
+                if getattr(self, "is_authenticating", False):
+                    mapped = 80.0 + (max(0.0, min(100.0, float(percent))) / 100.0) * 18.0
+                    self._update_auth_progress(mapped, msg)
+                    QApplication.processEvents()
+                    return
+                if self._is_launch_or_auth_busy() or getattr(self, "_batch_install_worker", None) is not None:
                     QApplication.processEvents()
                     return
                 self.step_progress_bar.setVisible(True)
@@ -9781,18 +10075,19 @@ class LauncherGUI(QMainWindow):
             if getattr(self, "_game_perf_paused", False) and hasattr(self.banner_widget, "pause_for_game"):
                 self.banner_widget.pause_for_game()
             
-            # Hide the progress bar after it's done loading, unless a launch pipeline, shortcut launch, or authentication is active
+            # Hide the progress bar after it's done loading, unless a launch pipeline, shortcut launch, batch install, or authentication is active
             if (
                 not self._is_launch_or_auth_busy()
+                and getattr(self, "_batch_install_worker", None) is None
                 and (not getattr(self, 'task_progress_bar', None) or not self.task_progress_bar.isVisible())
             ):
                 self.step_progress_bar.setRange(0, 100)
                 self.step_progress_bar.setValue(100)
                 self.step_progress_bar.setFormat("Ready! (100%)")
                 self.status_label.setText("Ready to launch.")
-                QTimer.singleShot(600, lambda: self.step_progress_bar.setVisible(False) if not self._is_launch_or_auth_busy() else None)
+                QTimer.singleShot(600, lambda: self.step_progress_bar.setVisible(False) if (not self._is_launch_or_auth_busy() and getattr(self, "_batch_install_worker", None) is None) else None)
         else:
-            if not self._is_launch_or_auth_busy():
+            if not self._is_launch_or_auth_busy() and getattr(self, "_batch_install_worker", None) is None:
                 self.step_progress_bar.setVisible(False)
                 self.status_label.setText("Ready to launch.")
 
@@ -10311,7 +10606,7 @@ class LauncherGUI(QMainWindow):
         if profile_name:
             self.set_active_profile(profile_name)
 
-    def quick_play_profile_target(self, profile_name: str, qp_type: str = None, qp_id: str = None, version_id: str = None):
+    def quick_play_profile_target(self, profile_name: str, qp_type: str = None, qp_id: str = None, version_id: str = None, _launch_step_offset: Optional[int] = None):
         """Switch to profile_name (if needed), select optional Quick Play world/server or version, and launch."""
         cfg = load_launcher_config()
         if profile_name and profile_name in (cfg.get("profiles") or {}):
@@ -10320,6 +10615,20 @@ class LauncherGUI(QMainWindow):
 
         if version_id and hasattr(self, "version_combo"):
             idx = self.version_combo.findData(version_id)
+            if idx < 0:
+                cur_data = self.version_combo.currentData()
+                cur_resolved = ""
+                if isinstance(cur_data, str) and (cur_data in ("latest", "latest-release", "latest-snapshot") or cur_data.startswith("latest-loader:")):
+                    cur_resolved = str(
+                        resolve_dynamic_version_target(
+                            cur_data,
+                            profile_name=profile_name,
+                            available_versions=getattr(self, "_available_versions_cache", None),
+                        ).get("version_id")
+                        or ""
+                    )
+                if cur_resolved == version_id:
+                    idx = self.version_combo.currentIndex()
             if idx < 0:
                 is_dl = version_id in get_downloaded_versions(profile_name=profile_name)
                 lbl = f"{version_id} [Downloaded]" if is_dl else version_id
@@ -10358,7 +10667,10 @@ class LauncherGUI(QMainWindow):
             self.main_tabs.setCurrentIndex(0)
 
         if not self._is_launch_or_auth_busy():
-            self.start_launch_sequence()
+            if _launch_step_offset is not None:
+                self.start_launch_sequence(step_offset=_launch_step_offset)
+            else:
+                self.start_launch_sequence()
 
     def refresh_profile_cards(self):
         """Rebuild clean clickable Profile Preview Cards (versions, worlds, mods, links & queued count — no dropdown/QP clutter)."""
@@ -10549,6 +10861,8 @@ class LauncherGUI(QMainWindow):
         target_profile: Optional[str] = None,
         launch_last: bool = False,
         quick_play: Optional[dict] = None,
+        _step_offset: int = 0,
+        _keep_progress: bool = False,
     ):
         """Install 1 or many queued Vanilla/Mod-Loader items onto their target profiles (including Java, Client, Libraries & Assets) and optionally launch."""
         if not items or self._is_mod_loader_installing():
@@ -10556,33 +10870,66 @@ class LauncherGUI(QMainWindow):
         if launch_last and target_profile:
             self.set_active_profile(target_profile)
 
-        self.set_progress_visible(True)
-        self.step_progress_bar.setRange(0, 100)
-        self.step_progress_bar.setValue(0)
-        self.step_progress_bar.setFormat(f"Preparing {len(items)} install(s)... (%p%)")
-        self.task_progress_bar.setRange(0, 100)
-        self.task_progress_bar.setValue(0)
-        self.task_progress_bar.setFormat("Current Task: %p%")
+        dev_mode = bool(getattr(self, "dev_mode", False))
+        batch_count = _BatchInstallWorker.count_total_steps(items, dev_mode=dev_mode)
+        post_steps = (1 if getattr(self, "skip_verification", True) else (7 if dev_mode else 5)) if launch_last else 0
+
+        # If Launch & Install was requested and the user still needs online login, authenticate FIRST
+        # so progress never resets from 100% back to Step 1 for login after installing.
+        if launch_last and _step_offset == 0 and not getattr(self, "is_offline", False):
+            cached_auth = get_auth_cache()
+            if not (isinstance(cached_auth, dict) and cached_auth.get("mc_access_token")):
+                self.clear_progress_error()
+                self._pending_batch_after_auth = {
+                    "items": [dict(x) for x in items],
+                    "target_profile": target_profile,
+                    "quick_play": quick_play,
+                }
+                self._launch_step_offset = 0
+                self._launch_total_steps = 1 + batch_count + post_steps
+                self._max_launch_pct = 0
+                self._monotonic_progress_active = True
+                self.is_pipeline_running = True
+                if not self.running_instances:
+                    self.results_text.clear()
+                    self._raw_log_lines = []
+                self.log("[InstallQueue] Authenticating before install and launch...")
+                self._begin_auth_flow(from_launch=True)
+                return
+
+        if not _keep_progress:
+            self.clear_progress_error()
+            self._max_launch_pct = 0
+            self._monotonic_progress_active = True
+            self.set_progress_visible(True)
+            self.step_progress_bar.setRange(0, 100)
+            self.step_progress_bar.setValue(0)
+            self.step_progress_bar.setFormat(f"Preparing {len(items)} install(s)... (%p%)")
+            self.task_progress_bar.setRange(0, 100)
+            self.task_progress_bar.setValue(0)
+            self.task_progress_bar.setFormat("Current Task: %p%")
+        else:
+            self._monotonic_progress_active = True
+            self.set_progress_visible(True)
+
         if hasattr(self, "loader_install_status"):
             self.loader_install_status.setText(f"Starting install ({len(items)} item(s))...")
         self.status_label.setText(f"Installing {len(items)} item(s)...")
         self.log(f"[InstallQueue] Starting install ({len(items)} item(s))...")
 
-        worker = _BatchInstallWorker(items, dev_mode=getattr(self, "dev_mode", False), parent=self)
+        worker = _BatchInstallWorker(
+            items,
+            dev_mode=dev_mode,
+            step_offset=_step_offset,
+            post_steps=post_steps,
+            parent=self,
+        )
         self._batch_install_worker = worker
 
-        def _on_step_prog(cur_s: int, tot_s: int, _step_name: str, task_pct: float, status_str: str):
-            base_pct = ((cur_s - 1) / max(1, tot_s)) * 100.0
-            added_pct = (max(0.0, min(100.0, task_pct)) / 100.0) * (100.0 / max(1, tot_s))
-            self.step_progress_bar.setValue(int(round(base_pct + added_pct)))
-            self.step_progress_bar.setFormat(f"Step {cur_s}/{tot_s} - %p%")
-            self.task_progress_bar.setRange(0, 100)
-            self.task_progress_bar.setValue(int(round(task_pct)))
-            self.task_progress_bar.setFormat("Current Task: %p%")
-            if status_str:
-                self.status_label.setText(status_str)
-                if hasattr(self, "loader_install_status"):
-                    self.loader_install_status.setText(status_str)
+        def _on_step_prog(cur_s: int, tot_s: int, step_name: str, task_pct: float, status_str: str):
+            self._apply_step_progress(cur_s, tot_s, step_name, task_pct, status_str)
+            if status_str and hasattr(self, "loader_install_status"):
+                self.loader_install_status.setText(status_str)
 
         def _on_item_done(qid: str, ok: bool, installed_vid: str, msg: str):
             if ok:
@@ -10600,8 +10947,12 @@ class LauncherGUI(QMainWindow):
         def _on_all_done(ok_count: int, fail_count: int, last_prof: str, last_ver: str):
             recorded_map = dict(getattr(worker, "last_recorded_by_profile", {}) or {})
             self._batch_install_worker = None
-            self.step_progress_bar.setValue(100 if ok_count else 0)
-            self.task_progress_bar.setValue(100 if ok_count else 0)
+            will_launch = bool(launch_last and ok_count > 0 and last_ver)
+            if not will_launch:
+                self._monotonic_progress_active = False
+                self._max_launch_pct = 0
+                self.step_progress_bar.setValue(100 if ok_count else 0)
+                self.task_progress_bar.setValue(100 if ok_count else 0)
             self._update_mod_loader_buttons()
             self.update_ui_state()
             self.load_versions()
@@ -10617,10 +10968,16 @@ class LauncherGUI(QMainWindow):
             summary = f"Installed {ok_count} item(s)" + (f", {fail_count} failed" if fail_count else "")
             if hasattr(self, "loader_install_status"):
                 self.loader_install_status.setText(summary)
-            if launch_last and ok_count > 0 and last_ver:
+            if will_launch:
                 qp_t = (quick_play or {}).get("type") if isinstance(quick_play, dict) else None
                 qp_i = str((quick_play or {}).get("id")) if isinstance(quick_play, dict) and (quick_play or {}).get("id") else None
-                self.quick_play_profile_target(last_prof or active_p, qp_t, qp_i, version_id=last_ver)
+                self.quick_play_profile_target(
+                    last_prof or active_p,
+                    qp_t,
+                    qp_i,
+                    version_id=last_ver,
+                    _launch_step_offset=_step_offset + batch_count,
+                )
                 return
             self.set_progress_visible(False)
             self.status_label.setText(summary + ".")
@@ -10903,7 +11260,9 @@ class LauncherGUI(QMainWindow):
         except Exception as e:
             self.log(f"[Warning] Failed checking graphics backend settings: {e}")
 
-    def start_launch_sequence(self):
+    def start_launch_sequence(self, step_offset: Optional[int] = None):
+        is_continuing_progress = step_offset is not None
+        cur_offset = max(0, int(step_offset or 0))
         self._is_source_pipeline = False
         raw_sel = self.version_combo.currentData() or getattr(self, "_selected_left_mc", None)
         if not raw_sel:
@@ -10975,12 +11334,19 @@ class LauncherGUI(QMainWindow):
         self.selected_quick_play = qp_data
         self.is_pipeline_running = True
         self._shortcut_launch_pending = False
-        self.status_label.setText(f"Starting launch sequence for Minecraft {self.selected_version}...")
-        self.step_progress_bar.setRange(0, 100)
-        self.step_progress_bar.setValue(0)
-        self.step_progress_bar.setFormat("Starting launch sequence...")
+        self._launch_step_offset = cur_offset
+        self._monotonic_progress_active = True
+        if not is_continuing_progress:
+            self._max_launch_pct = 0
+            self.status_label.setText(f"Starting launch sequence for Minecraft {self.selected_version}...")
+            self.step_progress_bar.setRange(0, 100)
+            self.step_progress_bar.setValue(0)
+            self.step_progress_bar.setFormat("Starting launch sequence...")
+            self.task_progress_bar.setFormat("Current Task: %p%")
+        else:
+            self.status_label.setText(f"Preparing launch for Minecraft {self.selected_version}...")
         self.update_ui_state()
-        if not self.running_instances:
+        if not self.running_instances and not is_continuing_progress:
             self.results_text.clear()
             self._raw_log_lines = []
         else:
@@ -10989,16 +11355,21 @@ class LauncherGUI(QMainWindow):
         self.log(f"=== Starting Launch Sequence for Minecraft {self.selected_version} ===")
         self.setWindowTitle(f"Minecraft - {self.selected_version} - Downloading...")
         
-        # Ensure task progress bar format is reset from any previous "Game Running!" state
-        self.task_progress_bar.setFormat("Current Task: %p%")
-        
         # Check Auth Cache first
         cached_auth = get_auth_cache()
         if isinstance(cached_auth, dict) and cached_auth.get("mc_access_token"):
             self.log("[System] Found valid authentication cache. Skipping login.")
             self.auth_data = cached_auth
-            # Skip Step 1 and go to Step 2 (start the pipeline)
-            self.start_download_pipeline()
+            self._launch_total_steps = DownloadPipelineWorker.estimate_step_count(
+                self.selected_version,
+                bool(getattr(self, "is_offline", False)),
+                bool(getattr(self, "dev_mode", False)),
+                bool(getattr(self, "skip_verification", True)),
+                include_auth=False,
+                step_offset=cur_offset,
+            )
+            # Skip auth step and go directly to the download/launch pipeline
+            self.start_download_pipeline(step_offset=cur_offset)
             return
         
         if getattr(self, 'is_offline', False):
@@ -11047,10 +11418,26 @@ class LauncherGUI(QMainWindow):
                 else:
                     self.log("[System] No command_config found. Using generic offline profile.")
                     self.auth_data = {'mc_username': 'OfflinePlayer', 'mc_uuid': '0', 'mc_access_token': '0', 'xbox_xuid': '0', 'launch_client_id': '0'}
-            self.start_download_pipeline()
+            self._launch_total_steps = DownloadPipelineWorker.estimate_step_count(
+                self.selected_version,
+                True,
+                bool(getattr(self, "dev_mode", False)),
+                bool(getattr(self, "skip_verification", True)),
+                include_auth=False,
+                step_offset=cur_offset,
+            )
+            self.start_download_pipeline(step_offset=cur_offset)
             return
 
-        # Step 1: Authentication (tries native Windows sign-in first on Windows, then linked-accounts fallback on close/failure)
+        # Step 1 (+ cur_offset): Authentication (tries native Windows sign-in first on Windows, then linked-accounts fallback on close/failure)
+        self._launch_total_steps = DownloadPipelineWorker.estimate_step_count(
+            self.selected_version,
+            False,
+            bool(getattr(self, "dev_mode", False)),
+            bool(getattr(self, "skip_verification", True)),
+            include_auth=True,
+            step_offset=cur_offset,
+        )
         self._begin_auth_flow(from_launch=True)
 
     def handle_auth_stdout(self):
@@ -11072,6 +11459,7 @@ class LauncherGUI(QMainWindow):
                 url = obj.get("auth_url")
                 hint = obj.get("login_hint") or getattr(self, "_pending_login_hint", None)
                 self.log("[System] Waiting for user to complete Microsoft login in popup window...")
+                self._update_auth_progress(25.0, "Waiting for Microsoft sign-in in popup...")
                 self.open_browser(url, login_hint=hint, mode="oauth_popup")
             elif obj.get("status") == "pending_browser_login":
                 code = obj.get("user_code") or ""
@@ -11085,11 +11473,9 @@ class LauncherGUI(QMainWindow):
                             cb.setText(code)
                     except Exception:
                         pass
-                    self.status_label.setText(f"Finish signing in in your browser (Code copied: {code})")
-                    self.step_progress_bar.setFormat(f"Waiting for browser sign-in... Code: {code}")
+                    self._update_auth_progress(25.0, f"Finish signing in in your browser (Code copied: {code})")
                 else:
-                    self.status_label.setText("Finish signing in in your default web browser...")
-                    self.step_progress_bar.setFormat("Waiting for browser sign-in...")
+                    self._update_auth_progress(25.0, "Finish signing in in your default web browser...")
             elif obj.get("status") == "pending_login":
                 url = obj.get("verification_uri")
                 code = obj.get("user_code")
@@ -11104,6 +11490,7 @@ class LauncherGUI(QMainWindow):
                     except Exception:
                         pass
                 self.log("[System] Waiting for user to complete Microsoft login in popup window...")
+                self._update_auth_progress(25.0, "Waiting for Microsoft verification...")
                 self.open_browser(url, login_hint=hint, user_code=code, mode="device_code")
             elif "mc_username" in obj:
                 if getattr(self, "_pending_login_hint", None) and not obj.get("msa_email"):
@@ -11116,11 +11503,7 @@ class LauncherGUI(QMainWindow):
                 else:
                     save_auth_cache(obj)
                 self._cleanup_browser()
-                self.step_progress_bar.setVisible(True)
-                self.step_progress_bar.setRange(0, 100)
-                self.step_progress_bar.setValue(50)
-                self.step_progress_bar.setFormat("Loading profile and textures... (%p%)")
-                self.status_label.setText("Loading profile and textures...")
+                self._update_auth_progress(75.0, "Loading profile and textures...")
                 QApplication.processEvents()
             elif "error" in obj:
                 self.log(f"[Error] {obj.get('error')}: {obj.get('details')}")
@@ -11172,10 +11555,15 @@ class LauncherGUI(QMainWindow):
                         selected_win_acc=selected_win_acc,
                         force_popup=True,
                         preserve_force_new=preserve_force,
+                        reset_progress=False,
                     )
                     return
 
             self.is_authenticating = False
+            self._monotonic_progress_active = False
+            self._max_launch_pct = 0
+            self._launch_step_offset = 0
+            self._pending_batch_after_auth = None
             self.step_progress_bar.setVisible(False)
             self.step_progress_bar.setRange(0, 100)
             self.is_pipeline_running = False
@@ -11192,17 +11580,19 @@ class LauncherGUI(QMainWindow):
             return
 
         # Keep the loading bar visible while finalizing authentication & loading profile textures
-        self.step_progress_bar.setVisible(True)
-        self.step_progress_bar.setRange(0, 100)
-        self.step_progress_bar.setValue(60)
-        self.step_progress_bar.setFormat("Finalizing authentication... (%p%)")
-        self.status_label.setText("Finalizing authentication...")
+        self._update_auth_progress(80.0, "Finalizing authentication...")
         QApplication.processEvents()
 
         self._finalize_auth(self.auth_data)
+        self._update_auth_progress(
+            100.0,
+            "Login complete!" if self.is_just_logging_in else "Authentication complete.",
+        )
         self.is_authenticating = False
 
         if self.is_just_logging_in:
+            self._monotonic_progress_active = False
+            self._max_launch_pct = 0
             self.is_pipeline_running = False
             self.step_progress_bar.setRange(0, 100)
             self.step_progress_bar.setValue(100)
@@ -11212,12 +11602,28 @@ class LauncherGUI(QMainWindow):
             self.update_ui_state()
             self.update_window_size()
             QTimer.singleShot(800, lambda: self.step_progress_bar.setVisible(False) if not getattr(self, 'is_pipeline_running', False) and not getattr(self, 'is_authenticating', False) else None)
+        elif getattr(self, "_pending_batch_after_auth", None):
+            pending_batch = self._pending_batch_after_auth
+            self._pending_batch_after_auth = None
+            self.is_pipeline_running = False
+            self.start_batch_install(
+                pending_batch["items"],
+                target_profile=pending_batch.get("target_profile"),
+                launch_last=True,
+                quick_play=pending_batch.get("quick_play"),
+                _step_offset=1,
+                _keep_progress=True,
+            )
         else:
-            self.start_download_pipeline()
+            next_offset = int(getattr(self, "_launch_step_offset", 0)) + 1
+            self.start_download_pipeline(step_offset=next_offset)
         
-    def start_download_pipeline(self):
+    def start_download_pipeline(self, step_offset: Optional[int] = None):
         self.clear_progress_error()
         self.is_pipeline_running = True
+        cur_offset = int(getattr(self, "_launch_step_offset", 0)) if step_offset is None else max(0, int(step_offset))
+        self._launch_step_offset = cur_offset
+        self._monotonic_progress_active = True
         self.task_progress_bar.setFormat("Current Task: %p%")
         self.set_progress_visible(True)
         self.update_ui_state()
@@ -11233,6 +11639,8 @@ class LauncherGUI(QMainWindow):
             dev_mode=getattr(self, 'dev_mode', False),
             quick_play=getattr(self, 'selected_quick_play', None),
             skip_verification=getattr(self, 'skip_verification', True),
+            step_offset=cur_offset,
+            profile_name=getattr(self, 'selected_profile_name', None),
             parent=self
         )
         self._pipeline_worker.progress_sig.connect(self._on_worker_progress)
@@ -11243,20 +11651,13 @@ class LauncherGUI(QMainWindow):
     def _on_worker_progress(self, current_step: int, total_steps: int, step_name: str, task_percent: float, status_str: str):
         if not self.is_pipeline_running:
             return
-        base_percent = ((current_step - 1) / total_steps) * 100
-        added_percent = (task_percent / 100.0) * (100.0 / total_steps)
-        self.step_progress_bar.setValue(int(base_percent + added_percent))
-        self.step_progress_bar.setFormat(f"Step {current_step}/{total_steps} - %p%")
-
-        self.task_progress_bar.setRange(0, 100)
-        self.task_progress_bar.setValue(int(task_percent))
-        self.task_progress_bar.setFormat("Current Task: %p%")
-
-        if status_str:
-            self.status_label.setText(status_str)
+        self._apply_step_progress(current_step, total_steps, step_name, task_percent, status_str)
 
     def _on_worker_done(self, success: bool, result, error_msg: str):
         self._pipeline_worker = None
+        self._monotonic_progress_active = False
+        self._max_launch_pct = 0
+        self._launch_step_offset = 0
         if not success:
             self.is_pipeline_running = False
             self.log("")
@@ -11811,11 +12212,7 @@ class LauncherGUI(QMainWindow):
                     self.parent_gui._browser_auth_done = True
                     if getattr(self.parent_gui, "browser_window", None):
                         self.parent_gui.browser_window.hide()
-                    self.parent_gui.step_progress_bar.setVisible(True)
-                    self.parent_gui.step_progress_bar.setRange(0, 100)
-                    self.parent_gui.step_progress_bar.setValue(40)
-                    self.parent_gui.step_progress_bar.setFormat("Completing Microsoft Sign-In... (%p%)")
-                    self.parent_gui.status_label.setText("Completing sign-in and fetching Minecraft profile...")
+                    self.parent_gui._update_auth_progress(55.0, "Completing sign-in and fetching Minecraft profile...")
                     QApplication.processEvents()
                     return
                 if message == "AGY_WEBAUTHN_START":
@@ -11941,8 +12338,7 @@ class LauncherGUI(QMainWindow):
         proc = getattr(self, "process", None)
         if mode == "oauth_popup" and proc:
             self.log("[System] Switching Microsoft sign-in to default web browser...")
-            self.status_label.setText("Opening your default web browser for sign-in...")
-            self.step_progress_bar.setFormat("Opening default web browser...")
+            self._update_auth_progress(35.0, "Opening your default web browser for sign-in...")
             try:
                 proc.write(b'{"switch_to_browser": true}\n')
                 proc.closeWriteChannel()
@@ -12181,11 +12577,7 @@ class LauncherGUI(QMainWindow):
                     pass
             if self.browser_window:
                 self.browser_window.hide()
-            self.step_progress_bar.setVisible(True)
-            self.step_progress_bar.setRange(0, 100)
-            self.step_progress_bar.setValue(40)
-            self.step_progress_bar.setFormat("Completing Microsoft Sign-In... (%p%)")
-            self.status_label.setText("Completing sign-in and fetching Minecraft profile...")
+            self._update_auth_progress(55.0, "Completing sign-in and fetching Minecraft profile...")
             QApplication.processEvents()
 
 if __name__ == '__main__':

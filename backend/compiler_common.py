@@ -39,7 +39,7 @@ class BuildMetadata:
     copyright_text: str
     language_name: str = "English (United States)"
     update_source_version: bool = True
-    sync_default_channel: bool = False
+    sync_default_channel: bool = True
     out_dir: str = str(ROOT_DIR / "dist")
     onedir: bool = False
     clean: bool = True
@@ -52,8 +52,11 @@ class BuildMetadata:
     codesign_identity: str = ""
 
 
+COMPILER_CONFIG_PATH = ROOT_DIR / "launcher_config.json"
+
+
 def looks_like_prerelease(version: str) -> bool:
-    return bool(re.search(r"(?:^|[-._])(pre|alpha|beta|rc|dev)\b", str(version or "").strip(), re.IGNORECASE))
+    return bool(re.search(r"(?:^|[-._])(pre(?:release)?|alpha|beta|rc|dev)(?=$|[-._0-9])", str(version or "").strip(), re.IGNORECASE))
 
 
 def resolve_language(language_spec: str) -> tuple[str, int, str]:
@@ -127,6 +130,24 @@ def read_source_version_and_channel() -> tuple[str, str]:
     return ver, ch
 
 
+def read_source_is_prerelease(version: str | None = None) -> bool:
+    """Read DEFAULT_IS_PRERELEASE from source files, falling back to version tag pattern."""
+    ver_val = version
+    if ver_val is None:
+        ver_val, _ = read_source_version_and_channel()
+    if looks_like_prerelease(ver_val):
+        return True
+    for src in (INSTALLER_PATH, LAUNCHER_UPDATE_PATH):
+        try:
+            if src.exists():
+                m = re.search(r"^DEFAULT_IS_PRERELEASE\s*=\s*(True|False)\b", src.read_text(encoding="utf-8"), re.MULTILINE)
+                if m:
+                    return m.group(1) == "True"
+        except Exception:
+            pass
+    return False
+
+
 def _replace_python_assignment(path: Path, var_name: str, new_val: str) -> bool:
     if not path.exists():
         return False
@@ -139,20 +160,44 @@ def _replace_python_assignment(path: Path, var_name: str, new_val: str) -> bool:
     return count > 0
 
 
+def _replace_python_bool_assignment(path: Path, var_name: str, new_val: bool) -> bool:
+    if not path.exists():
+        return False
+    orig = path.read_text(encoding="utf-8")
+    pattern = rf'^({re.escape(var_name)}\s*=\s*)(?:True|False)\b'
+    lit = "True" if new_val else "False"
+    updated, count = re.subn(pattern, rf'\g<1>{lit}', orig, flags=re.MULTILINE)
+    if count > 0 and updated != orig:
+        path.write_bytes(updated.replace("\r\n", "\n").encode("utf-8"))
+        return True
+    return count > 0
+
+
 def sync_version_in_sources(
-    version: str,
+    version: str | None,
     default_channel: str | None = None,
+    is_prerelease: bool | None = None,
     log_cb=None,
 ) -> list[str]:
-    """Update DEFAULT_LAUNCHER_VERSION in source files and optional Default Channel in download_options.json."""
-    clean_ver = str(version or "").strip()
-    if not clean_ver:
+    """Update DEFAULT_LAUNCHER_VERSION / DEFAULT_IS_PRERELEASE in source files and optional Default Channel in download_options.json."""
+    clean_ver = str(version or "").strip() if version is not None else ""
+    if version is not None and not clean_ver:
         raise ValueError("Version string cannot be empty.")
+
+    eff_pre = (
+        bool(is_prerelease)
+        if is_prerelease is not None
+        else ((default_channel == "prerelease") or looks_like_prerelease(clean_ver))
+    )
 
     updated_files: list[str] = []
     for target in (LAUNCHER_UPDATE_PATH, INSTALLER_PATH):
-        changed_ver = _replace_python_assignment(target, "DEFAULT_LAUNCHER_VERSION", clean_ver)
-        if changed_ver:
+        changed_any = False
+        if clean_ver:
+            changed_any = _replace_python_assignment(target, "DEFAULT_LAUNCHER_VERSION", clean_ver) or changed_any
+        if clean_ver or is_prerelease is not None:
+            changed_any = _replace_python_bool_assignment(target, "DEFAULT_IS_PRERELEASE", eff_pre) or changed_any
+        if changed_any:
             try:
                 updated_files.append(str(target.relative_to(ROOT_DIR)))
             except ValueError:
@@ -173,36 +218,165 @@ def sync_version_in_sources(
             pass
 
     if log_cb:
-        msg = f"[*] Source version set to '{clean_ver}'"
+        parts = []
+        if clean_ver:
+            parts.append(f"version='{clean_ver}'")
+        if clean_ver or is_prerelease is not None:
+            parts.append(f"prerelease={eff_pre}")
         if default_channel in ("stable", "prerelease"):
-            msg += f", Default Channel='{default_channel}' (in download_options.json)"
-        msg += f" in {', '.join(updated_files) or 'no changes needed'}."
-        log_cb(msg)
+            parts.append(f"Default Channel='{default_channel}'")
+        summary = ", ".join(parts) or "source config"
+        log_cb(f"[*] Synced {summary} in {', '.join(updated_files) or 'no changes needed'}.")
     return updated_files
 
 
-def default_metadata_for(target_kind: str) -> BuildMetadata:
-    ver, ch = read_source_version_and_channel()
-    is_pre = (ch == "prerelease") or looks_like_prerelease(ver)
+def load_compiler_settings(target_kind: str, config_path: Path | None = None) -> dict:
+    """Load saved executable properties and build settings for `target_kind` ('installer' or 'launcher')."""
+    import json
+    cfg_file = Path(config_path) if config_path else COMPILER_CONFIG_PATH
+    try:
+        if cfg_file.is_file():
+            data = json.loads(cfg_file.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                comp = data.get("compiler")
+                if isinstance(comp, dict) and isinstance(comp.get(target_kind), dict):
+                    return dict(comp[target_kind])
+    except Exception:
+        pass
+    return {}
+
+
+def save_compiler_settings(meta: BuildMetadata, config_path: Path | None = None) -> Path:
+    """Persist executable properties and compiler preferences per target without storing certificate passwords."""
+    import json
+    cfg_file = Path(config_path) if config_path else COMPILER_CONFIG_PATH
+    cfg_file.parent.mkdir(parents=True, exist_ok=True)
+    data = {}
+    try:
+        if cfg_file.is_file():
+            loaded = json.loads(cfg_file.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data = loaded
+    except Exception:
+        data = {}
+
+    compiler_node = data.get("compiler")
+    if not isinstance(compiler_node, dict):
+        compiler_node = {}
+    src_ver, _ = read_source_version_and_channel()
+    compiler_node[meta.target_kind] = {
+        "version": str(meta.version or "").strip(),
+        "source_version_snapshot": src_ver,
+        "is_prerelease": bool(meta.is_prerelease),
+        "product_name": meta.product_name,
+        "file_description": meta.file_description,
+        "company_name": meta.company_name,
+        "copyright_text": meta.copyright_text,
+        "language_name": meta.language_name,
+        "update_source_version": bool(meta.update_source_version),
+        "sync_default_channel": bool(meta.sync_default_channel),
+        "out_dir": meta.out_dir,
+        "onedir": bool(meta.onedir),
+        "clean": bool(meta.clean),
+        "console": bool(meta.console),
+        "install_reqs": bool(meta.install_reqs),
+        "pfx_path": meta.pfx_path,
+        "cert_thumbprint": meta.cert_thumbprint,
+        "timestamp_url": meta.timestamp_url,
+        "codesign_identity": meta.codesign_identity,
+    }
+    data["compiler"] = compiler_node
+
+    payload = (json.dumps(data, indent=4) + "\n").encode("utf-8")
+    tmp_file = cfg_file.with_name(cfg_file.name + ".tmp")
+    try:
+        tmp_file.write_bytes(payload)
+        os.replace(str(tmp_file), str(cfg_file))
+    except Exception:
+        cfg_file.write_bytes(payload)
+        try:
+            tmp_file.unlink(missing_ok=True)
+        except Exception:
+            pass
+    return cfg_file
+
+
+def default_metadata_for(
+    target_kind: str,
+    include_saved: bool = True,
+    config_path: Path | None = None,
+) -> BuildMetadata:
+    ver, _ch = read_source_version_and_channel()
+    src_pre = read_source_is_prerelease(ver)
     if target_kind == "installer":
-        return BuildMetadata(
+        meta = BuildMetadata(
             target_kind="installer",
             version=ver,
-            is_prerelease=is_pre,
+            is_prerelease=src_pre,
             product_name="PyMcLauncher Installer",
             file_description="PyMcLauncher Installer",
             company_name="cloudyhair6",
             copyright_text="Copyright © 2026 cloudyhair6",
+            sync_default_channel=True,
         )
-    return BuildMetadata(
-        target_kind="launcher",
-        version=ver,
-        is_prerelease=is_pre,
-        product_name="PyMcLauncher",
-        file_description="PyMcLauncher",
-        company_name="cloudyhair6",
-        copyright_text="Copyright © 2026 cloudyhair6",
-    )
+    else:
+        meta = BuildMetadata(
+            target_kind="launcher",
+            version=ver,
+            is_prerelease=src_pre,
+            product_name="PyMcLauncher",
+            file_description="PyMcLauncher",
+            company_name="cloudyhair6",
+            copyright_text="Copyright © 2026 cloudyhair6",
+            sync_default_channel=True,
+        )
+
+    if not include_saved:
+        return meta
+
+    saved = load_compiler_settings(target_kind, config_path=config_path)
+    if not saved:
+        return meta
+
+    for str_key in (
+        "product_name",
+        "file_description",
+        "company_name",
+        "copyright_text",
+        "language_name",
+        "out_dir",
+        "pfx_path",
+        "cert_thumbprint",
+        "timestamp_url",
+        "codesign_identity",
+    ):
+        if str_key in saved and isinstance(saved[str_key], str):
+            val = saved[str_key]
+            # Require non-empty product_name/file_description/out_dir/timestamp_url so blank strings don't break builds
+            if str_key in ("product_name", "file_description", "out_dir", "timestamp_url") and not val.strip():
+                continue
+            setattr(meta, str_key, val)
+
+    for bool_key in (
+        "update_source_version",
+        "sync_default_channel",
+        "onedir",
+        "clean",
+        "console",
+        "install_reqs",
+    ):
+        if bool_key in saved:
+            setattr(meta, bool_key, bool(saved[bool_key]))
+
+    same_src_ver = (saved.get("source_version_snapshot") == ver)
+    if same_src_ver:
+        if not meta.update_source_version and isinstance(saved.get("version"), str) and saved["version"].strip():
+            meta.version = saved["version"].strip()
+        if looks_like_prerelease(meta.version):
+            meta.is_prerelease = True
+        elif "is_prerelease" in saved:
+            meta.is_prerelease = bool(saved["is_prerelease"])
+    return meta
 
 
 def ensure_build_dependencies(force_install: bool = False, log_cb=None):
@@ -349,6 +523,7 @@ def patch_macos_info_plist(app_path: Path, meta: BuildMetadata):
         data["CFBundleDisplayName"] = meta.file_description.strip() or meta.product_name.strip()
         data["CFBundleShortVersionString"] = str(meta.version).strip().lstrip("vV")
         data["CFBundleVersion"] = ".".join(str(x) for x in ver_tuple)
+        data["PyMcLauncherPrerelease"] = bool(meta.is_prerelease)
         if meta.copyright_text.strip():
             data["NSHumanReadableCopyright"] = meta.copyright_text.strip()
         with open(plist_path, "wb") as f:
@@ -500,30 +675,43 @@ def build_arg_parser(target_kind: str, description: str) -> argparse.ArgumentPar
     p.add_argument("--prerelease", action="store_true", help="Mark compiled executable & metadata as Pre-release")
     p.add_argument("--stable", action="store_true", help="Explicitly mark compiled executable as Stable release")
     p.add_argument("--no-update-source-version", action="store_true", help="Do not modify DEFAULT_LAUNCHER_VERSION in source files")
-    p.add_argument("--sync-default-channel", action="store_true", help="Also set 'Default Channel' in download_options.json to prerelease/stable")
+    p.add_argument("--sync-default-channel", dest="sync_default_channel", action="store_true", default=None, help="Sync 'Default Channel' in download_options.json to prerelease/stable")
+    p.add_argument("--no-sync-default-channel", dest="sync_default_channel", action="store_false", help="Do not modify 'Default Channel' in download_options.json")
     p.add_argument("--product-name", type=str, default=defaults.product_name, help="PE ProductName / macOS CFBundleName")
     p.add_argument("--description", type=str, default=defaults.file_description, help="PE FileDescription / Windows Taskbar label")
     p.add_argument("--author", "--company", "--publisher", type=str, default=defaults.company_name, dest="company_name", help="PE CompanyName (Author / Publisher)")
     p.add_argument("--copyright", type=str, default=defaults.copyright_text, dest="copyright_text", help="PE LegalCopyright string")
     p.add_argument("--language", type=str, default=defaults.language_name, help="PE VersionInfo language (e.g. 'English (United States)', 'English (United Kingdom)', or '0409')")
     p.add_argument("--out-dir", type=str, default=defaults.out_dir, help="Output directory (default: dist)")
-    p.add_argument("--onedir", action="store_true", help="Build directory bundle instead of single-file executable")
+    p.add_argument("--onedir", dest="onedir", action="store_true", default=None, help="Build directory bundle instead of single-file executable")
+    p.add_argument("--onefile", dest="onedir", action="store_false", help="Build single-file executable")
     p.add_argument("--no-clean", action="store_true", help="Reuse previous PyInstaller cache")
-    p.add_argument("--console", action="store_true", help="Keep console window attached for debugging")
-    p.add_argument("--install-reqs", action="store_true", help="Force pip install -r backend/requirements.txt first")
-    p.add_argument("--pfx", type=str, default="", help="Optional .pfx/.p12 Code Signing certificate path for Windows Authenticode signing")
+    p.add_argument("--console", dest="console", action="store_true", default=None, help="Keep console window attached for debugging")
+    p.add_argument("--windowed", dest="console", action="store_false", help="Hide console window (GUI binary)")
+    p.add_argument("--install-reqs", dest="install_reqs", action="store_true", default=None, help="Force pip install -r backend/requirements.txt first")
+    p.add_argument("--pfx", type=str, default=defaults.pfx_path, help="Optional .pfx/.p12 Code Signing certificate path for Windows Authenticode signing")
     p.add_argument("--pfx-password", type=str, default="", help="Optional password for --pfx certificate")
-    p.add_argument("--cert-thumbprint", type=str, default="", help="Optional SHA-1 certificate thumbprint in Windows Cert:\\CurrentUser\\My")
-    p.add_argument("--timestamp-url", type=str, default="http://timestamp.digicert.com", help="RFC3161 timestamp server URL")
-    p.add_argument("--codesign-identity", type=str, default="", help="Optional macOS codesign identity")
+    p.add_argument("--cert-thumbprint", type=str, default=defaults.cert_thumbprint, help="Optional SHA-1 certificate thumbprint in Windows Cert:\\CurrentUser\\My")
+    p.add_argument("--timestamp-url", type=str, default=defaults.timestamp_url, help="RFC3161 timestamp server URL")
+    p.add_argument("--codesign-identity", type=str, default=defaults.codesign_identity, help="Optional macOS codesign identity")
+    p.add_argument("--save-settings", action="store_true", help="Save executable properties & CLI build options for future compiles")
     return p
 
 
 def metadata_from_args(args: argparse.Namespace, target_kind: str) -> BuildMetadata:
-    is_pre = True if args.prerelease else (False if args.stable else looks_like_prerelease(args.version))
+    defaults = default_metadata_for(target_kind)
+    ver_clean = args.version.strip()
+    if args.prerelease:
+        is_pre = True
+    elif args.stable:
+        is_pre = False
+    elif ver_clean != defaults.version:
+        is_pre = looks_like_prerelease(ver_clean)
+    else:
+        is_pre = defaults.is_prerelease
     return BuildMetadata(
         target_kind=target_kind,
-        version=args.version.strip(),
+        version=ver_clean,
         is_prerelease=is_pre,
         product_name=args.product_name,
         file_description=args.description,
@@ -531,12 +719,12 @@ def metadata_from_args(args: argparse.Namespace, target_kind: str) -> BuildMetad
         copyright_text=args.copyright_text,
         language_name=args.language,
         update_source_version=not args.no_update_source_version,
-        sync_default_channel=bool(args.sync_default_channel),
+        sync_default_channel=(defaults.sync_default_channel if args.sync_default_channel is None else bool(args.sync_default_channel)),
         out_dir=args.out_dir,
-        onedir=bool(args.onedir),
-        clean=not bool(args.no_clean),
-        console=bool(args.console),
-        install_reqs=bool(args.install_reqs),
+        onedir=(defaults.onedir if args.onedir is None else bool(args.onedir)),
+        clean=(defaults.clean if not args.no_clean else False),
+        console=(defaults.console if args.console is None else bool(args.console)),
+        install_reqs=(defaults.install_reqs if args.install_reqs is None else bool(args.install_reqs)),
         pfx_path=args.pfx,
         pfx_password=args.pfx_password,
         cert_thumbprint=args.cert_thumbprint,
@@ -550,6 +738,8 @@ def run_compiler_entrypoint(target_kind: str, description: str, build_fn, argv: 
     parser = build_arg_parser(target_kind, description)
     args = parser.parse_args(raw_argv)
     meta = metadata_from_args(args, target_kind)
+    if getattr(args, "save_settings", False):
+        save_compiler_settings(meta)
 
     open_gui = args.gui or (len(raw_argv) == 0)
     if open_gui and not args.no_gui:
@@ -586,8 +776,30 @@ def _run_qt_compiler_gui(QtCore, QtGui, QtWidgets, initial_meta: BuildMetadata, 
     svg_path = ROOT_DIR / "images" / "icon" / "PyMcLauncher.svg"
     app_icon = QtGui.QIcon()
     if svg_path.exists():
-        app_icon.addFile(str(svg_path))
-    if ico_path.exists():
+        try:
+            from PyQt6.QtSvg import QSvgRenderer
+
+            renderer = QSvgRenderer(str(svg_path))
+            if renderer.isValid():
+                default_sz = renderer.defaultSize()
+                vb = renderer.viewBoxF()
+                src_w = float(default_sz.width()) if default_sz.isValid() and default_sz.width() > 0 else (float(vb.width()) if vb.width() > 0 else 1.0)
+                src_h = float(default_sz.height()) if default_sz.isValid() and default_sz.height() > 0 else (float(vb.height()) if vb.height() > 0 else 1.0)
+                for sz in (16, 20, 24, 32, 48, 64, 128, 256):
+                    ratio = min(sz / src_w, sz / src_h)
+                    dw, dh = src_w * ratio, src_h * ratio
+                    pix = QtGui.QPixmap(sz, sz)
+                    pix.fill(QtCore.Qt.GlobalColor.transparent)
+                    p = QtGui.QPainter(pix)
+                    p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+                    renderer.render(p, QtCore.QRectF((sz - dw) / 2.0, (sz - dh) / 2.0, dw, dh))
+                    p.end()
+                    app_icon.addPixmap(pix)
+        except Exception:
+            pass
+        if app_icon.isNull():
+            app_icon.addFile(str(svg_path))
+    if app_icon.isNull() and ico_path.exists():
         app_icon.addFile(str(ico_path))
     if not app_icon.isNull():
         app.setWindowIcon(app_icon)
@@ -615,17 +827,27 @@ def _run_qt_compiler_gui(QtCore, QtGui, QtWidgets, initial_meta: BuildMetadata, 
     pre_cb.setChecked(initial_meta.is_prerelease)
     ver_form.addRow("", pre_cb)
 
-    sync_src_cb = QtWidgets.QCheckBox("Update DEFAULT_LAUNCHER_VERSION in backend/launcher_update.py && installer.py")
+    sync_src_cb = QtWidgets.QCheckBox("Update DEFAULT_LAUNCHER_VERSION && DEFAULT_IS_PRERELEASE in backend/launcher_update.py && installer.py")
     sync_src_cb.setChecked(initial_meta.update_source_version)
     ver_form.addRow("", sync_src_cb)
 
-    sync_ch_cb = QtWidgets.QCheckBox("Also set 'Default Channel' in download_options.json to match Pre-release")
+    sync_ch_cb = QtWidgets.QCheckBox("Also set 'Default Channel' in download_options.json to match Pre-release checkbox")
+    sync_ch_cb.setToolTip(
+        "Sets 'Default Channel' in download_options.json to 'prerelease' when Pre-release is checked above, "
+        "or 'stable' when unchecked."
+    )
     sync_ch_cb.setChecked(initial_meta.sync_default_channel)
     ver_form.addRow("", sync_ch_cb)
 
+    ver_state = {"was_pre_tag": looks_like_prerelease(initial_meta.version)}
+
     def _on_ver_typed(txt: str):
-        if looks_like_prerelease(txt):
+        is_tag_pre = looks_like_prerelease(txt)
+        if is_tag_pre:
             pre_cb.setChecked(True)
+        elif ver_state["was_pre_tag"]:
+            pre_cb.setChecked(False)
+        ver_state["was_pre_tag"] = is_tag_pre
 
     ver_edit.textChanged.connect(_on_ver_typed)
     root_layout.addWidget(ver_box)
@@ -738,11 +960,15 @@ def _run_qt_compiler_gui(QtCore, QtGui, QtWidgets, initial_meta: BuildMetadata, 
 
     btn_row = QtWidgets.QHBoxLayout()
     sync_only_btn = QtWidgets.QPushButton("Update Source Version Only")
+    save_props_btn = QtWidgets.QPushButton("Save Properties")
+    reset_props_btn = QtWidgets.QPushButton("Reset Defaults")
     open_dist_btn = QtWidgets.QPushButton("Open Output Folder")
     compile_btn = QtWidgets.QPushButton(f"Compile {title_kind}")
     compile_btn.setDefault(True)
     compile_btn.setStyleSheet("font-weight: bold; padding: 6px 14px;")
     btn_row.addWidget(sync_only_btn)
+    btn_row.addWidget(save_props_btn)
+    btn_row.addWidget(reset_props_btn)
     btn_row.addWidget(open_dist_btn)
     btn_row.addStretch(1)
     btn_row.addWidget(compile_btn)
@@ -769,20 +995,61 @@ def _run_qt_compiler_gui(QtCore, QtGui, QtWidgets, initial_meta: BuildMetadata, 
             pfx_password=pass_edit.text(),
             cert_thumbprint=thumb_edit.text().strip(),
             timestamp_url=ts_edit.text().strip() or "http://timestamp.digicert.com",
+            codesign_identity=initial_meta.codesign_identity,
         )
+
+    def _apply_meta_to_form(m: BuildMetadata):
+        ver_state["was_pre_tag"] = looks_like_prerelease(m.version)
+        ver_edit.setText(m.version)
+        pre_cb.setChecked(m.is_prerelease)
+        sync_src_cb.setChecked(m.update_source_version)
+        sync_ch_cb.setChecked(m.sync_default_channel)
+        prod_edit.setText(m.product_name)
+        desc_edit.setText(m.file_description)
+        comp_edit.setText(m.company_name)
+        copy_edit.setText(m.copyright_text)
+        idx_l = lang_combo.findData(m.language_name)
+        if idx_l >= 0:
+            lang_combo.setCurrentIndex(idx_l)
+        out_edit.setText(m.out_dir)
+        onedir_cb.setChecked(m.onedir)
+        clean_cb.setChecked(m.clean)
+        console_cb.setChecked(m.console)
+        reqs_cb.setChecked(m.install_reqs)
+        pfx_edit.setText(m.pfx_path)
+        thumb_edit.setText(m.cert_thumbprint)
+        ts_edit.setText(m.timestamp_url)
 
     def _append_log(msg: str):
         log_view.append(msg)
 
+    def _on_save_only():
+        meta = _collect_meta()
+        cfg_file = save_compiler_settings(meta)
+        _append_log(f"[*] Saved {title_kind} executable properties & settings to {cfg_file.name}.")
+
+    def _on_reset_defaults():
+        fresh = default_metadata_for(initial_meta.target_kind, include_saved=False)
+        _apply_meta_to_form(fresh)
+        save_compiler_settings(fresh)
+        _append_log(f"[*] Reset {title_kind} executable properties & settings to defaults.")
+
     def _on_sync_only():
         meta = _collect_meta()
+        save_compiler_settings(meta)
         ch_val = ("prerelease" if meta.is_prerelease else "stable") if meta.sync_default_channel else None
         try:
-            changed = sync_version_in_sources(meta.version, default_channel=ch_val, log_cb=_append_log)
+            changed = sync_version_in_sources(
+                meta.version,
+                default_channel=ch_val,
+                is_prerelease=meta.is_prerelease,
+                log_cb=_append_log,
+            )
             QtWidgets.QMessageBox.information(
                 win,
                 "Version Updated",
-                f"Updated DEFAULT_LAUNCHER_VERSION to '{meta.version}' in:\n" + ("\n".join(changed) or "(already up to date)"),
+                f"Synced version '{meta.version}' (Pre-release={meta.is_prerelease}) in:\n"
+                + ("\n".join(changed) or "(already up to date)"),
             )
         except Exception as e:
             QtWidgets.QMessageBox.critical(win, "Update Error", str(e))
@@ -809,9 +1076,13 @@ def _run_qt_compiler_gui(QtCore, QtGui, QtWidgets, initial_meta: BuildMetadata, 
 
     def _on_compile():
         meta = _collect_meta()
+        save_compiler_settings(meta)
         log_view.clear()
+        _append_log("[*] Saved executable properties & build settings for future compiles.")
         compile_btn.setEnabled(False)
         sync_only_btn.setEnabled(False)
+        save_props_btn.setEnabled(False)
+        reset_props_btn.setEnabled(False)
         pbar.setRange(0, 0)
 
         worker = _BuildWorker(meta)
@@ -823,6 +1094,8 @@ def _run_qt_compiler_gui(QtCore, QtGui, QtWidgets, initial_meta: BuildMetadata, 
             pbar.setValue(100 if ok else 0)
             compile_btn.setEnabled(True)
             sync_only_btn.setEnabled(True)
+            save_props_btn.setEnabled(True)
+            reset_props_btn.setEnabled(True)
             if ok:
                 QtWidgets.QMessageBox.information(win, "Build Complete", f"Successfully compiled:\n{info}")
             else:
@@ -831,7 +1104,19 @@ def _run_qt_compiler_gui(QtCore, QtGui, QtWidgets, initial_meta: BuildMetadata, 
         worker.done_sig.connect(_on_done)
         worker.start()
 
+    orig_close_event = win.closeEvent
+
+    def _on_close(event):
+        try:
+            save_compiler_settings(_collect_meta())
+        except Exception:
+            pass
+        return orig_close_event(event)
+
+    win.closeEvent = _on_close
     sync_only_btn.clicked.connect(_on_sync_only)
+    save_props_btn.clicked.connect(_on_save_only)
+    reset_props_btn.clicked.connect(_on_reset_defaults)
     open_dist_btn.clicked.connect(_on_open_out)
     compile_btn.clicked.connect(_on_compile)
 
@@ -896,24 +1181,35 @@ def _run_tk_compiler_gui(initial_meta: BuildMetadata, build_fn):
 
     btn_compile = tk.Button(frm, text=f"Compile {title_kind}")
 
-    def _start():
-        btn_compile.config(state="disabled")
-        log_box.delete("1.0", tk.END)
-        meta = BuildMetadata(
+    def _collect_tk_meta() -> BuildMetadata:
+        return BuildMetadata(
             target_kind=initial_meta.target_kind,
-            version=ver_var.get().strip(),
+            version=ver_var.get().strip() or initial_meta.version,
             is_prerelease=pre_var.get(),
-            product_name=prod_var.get().strip(),
-            file_description=desc_var.get().strip() or prod_var.get().strip(),
+            product_name=prod_var.get().strip() or initial_meta.product_name,
+            file_description=desc_var.get().strip() or prod_var.get().strip() or initial_meta.file_description,
             company_name=comp_var.get().strip(),
             copyright_text=copy_var.get().strip(),
             language_name=lang_var.get(),
             update_source_version=sync_src_var.get(),
             sync_default_channel=sync_ch_var.get(),
-            out_dir=out_var.get().strip(),
+            out_dir=out_var.get().strip() or initial_meta.out_dir,
+            onedir=initial_meta.onedir,
+            clean=initial_meta.clean,
+            console=initial_meta.console,
+            install_reqs=initial_meta.install_reqs,
             pfx_path=pfx_var.get().strip(),
             pfx_password=pass_var.get(),
+            cert_thumbprint=initial_meta.cert_thumbprint,
+            timestamp_url=initial_meta.timestamp_url,
+            codesign_identity=initial_meta.codesign_identity,
         )
+
+    def _start():
+        btn_compile.config(state="disabled")
+        log_box.delete("1.0", tk.END)
+        meta = _collect_tk_meta()
+        save_compiler_settings(meta)
 
         def _worker():
             try:
@@ -925,6 +1221,14 @@ def _run_tk_compiler_gui(initial_meta: BuildMetadata, build_fn):
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    def _on_tk_close():
+        try:
+            save_compiler_settings(_collect_tk_meta())
+        except Exception:
+            pass
+        root.destroy()
+
+    root.protocol("WM_DELETE_WINDOW", _on_tk_close)
     btn_compile.config(command=_start)
     btn_compile.grid(row=len(rows) + 2, column=0, columnspan=2, pady=6)
     root.mainloop()

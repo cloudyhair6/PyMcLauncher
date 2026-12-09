@@ -80,13 +80,16 @@ def download_version(version_id, jar_type="client", json_mode=None, is_dev_mode=
     # Check if a standalone pre-built jar exists (e.g., jarmodded Risugami profile)
     version_dir = get_dir("versions")
     version_dir.mkdir(parents=True, exist_ok=True)
+    jar_version_id = version_json.get("_jar_version_id") or version_json.get("jar") or version_id
     custom_candidates = [
         version_dir / version_id / f"{version_id}.jar",
         version_dir / version_id / f"{version_id}-{jar_type}.jar",
     ]
     if jar_type == "client":
         for custom_jar in custom_candidates:
-            if custom_jar.exists() and custom_jar.stat().st_size > 0 and not version_json.get("downloads"):
+            if custom_jar.exists() and custom_jar.stat().st_size > 0 and (
+                not version_json.get("downloads") or jar_version_id == version_id
+            ):
                 print(f"[OK] Custom modded JAR for {version_id} already exists.")
                 return True
 
@@ -100,7 +103,6 @@ def download_version(version_id, jar_type="client", json_mode=None, is_dev_mode=
     expected_sha1 = jar_download.get('sha1', None)
 
     # Inherited profiles share the parent vanilla client JAR unless they specify their own
-    jar_version_id = version_json.get("_jar_version_id") or version_json.get("jar") or version_id
     file_path = version_dir / f"{jar_version_id}-{jar_type}.jar"
 
     # Check if already downloaded

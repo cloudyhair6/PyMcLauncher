@@ -37,6 +37,7 @@ CONFIG_FILE = "launcher_config.json"
 LEGACY_UPDATER_CONFIG_FILE = "updater_config.json"
 DEFAULT_OPTION = "Minecraft Launcher for PC"
 DEFAULT_LAUNCHER_VERSION = "v3.1"
+DEFAULT_IS_PRERELEASE = False
 
 
 def _get_install_dir():
@@ -408,15 +409,100 @@ def _lookup_setting(mapping, *names):
     return None
 
 
+def _read_pe_is_prerelease(exe_path):
+    """Return True/False from Windows PE VS_FIXEDFILEINFO VS_FF_PRERELEASE, or None if unavailable."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        ver_dll = ctypes.windll.version
+        dummy = wintypes.DWORD(0)
+        size = ver_dll.GetFileVersionInfoSizeW(str(exe_path), ctypes.byref(dummy))
+        if not size:
+            return None
+        buf = ctypes.create_string_buffer(size)
+        if not ver_dll.GetFileVersionInfoW(str(exe_path), 0, size, buf):
+            return None
+
+        class _VS_FIXEDFILEINFO(ctypes.Structure):
+            _fields_ = [
+                ("dwSignature", wintypes.DWORD),
+                ("dwStrucVersion", wintypes.DWORD),
+                ("dwFileVersionMS", wintypes.DWORD),
+                ("dwFileVersionLS", wintypes.DWORD),
+                ("dwProductVersionMS", wintypes.DWORD),
+                ("dwProductVersionLS", wintypes.DWORD),
+                ("dwFileFlagsMask", wintypes.DWORD),
+                ("dwFileFlags", wintypes.DWORD),
+                ("dwFileOS", wintypes.DWORD),
+                ("dwFileType", wintypes.DWORD),
+                ("dwFileSubtype", wintypes.DWORD),
+                ("dwFileDateMS", wintypes.DWORD),
+                ("dwFileDateLS", wintypes.DWORD),
+            ]
+
+        ptr = ctypes.c_void_p()
+        length = wintypes.UINT(0)
+        if not ver_dll.VerQueryValueW(buf, "\\", ctypes.byref(ptr), ctypes.byref(length)):
+            return None
+        if not ptr or length.value < ctypes.sizeof(_VS_FIXEDFILEINFO):
+            return None
+        ffi = _VS_FIXEDFILEINFO.from_address(ptr.value)
+        if ffi.dwSignature != 0xFEEF04BD:
+            return None
+        mask = ffi.dwFileFlagsMask or 0x3F
+        return bool((ffi.dwFileFlags & mask) & 0x2)
+    except Exception:
+        return None
+
+
+def _read_macos_plist_is_prerelease(exe_path):
+    """Return True/False from macOS bundle Info.plist if compiled as .app, or None."""
+    try:
+        import plistlib
+
+        p = Path(exe_path).resolve()
+        for parent in p.parents:
+            if parent.suffix == ".app":
+                plist_path = parent / "Contents" / "Info.plist"
+                if plist_path.is_file():
+                    with open(plist_path, "rb") as f:
+                        data = plistlib.load(f)
+                    if "PyMcLauncherPrerelease" in data:
+                        return bool(data["PyMcLauncherPrerelease"])
+                    sv = str(data.get("CFBundleShortVersionString") or "")
+                    if sv:
+                        return _looks_like_prerelease_tag(sv)
+                break
+    except Exception:
+        pass
+    return None
+
+
+def is_installer_prerelease():
+    """Return True if this installer build (PE/plist flags, build constant, or version tag) is a pre-release."""
+    if getattr(sys, "frozen", False):
+        if sys.platform == "win32":
+            pe_flag = _read_pe_is_prerelease(sys.executable)
+            if pe_flag is not None:
+                return pe_flag
+        elif sys.platform == "darwin":
+            mac_flag = _read_macos_plist_is_prerelease(sys.executable)
+            if mac_flag is not None:
+                return mac_flag
+    return bool(globals().get("DEFAULT_IS_PRERELEASE", False)) or _looks_like_prerelease_tag(DEFAULT_LAUNCHER_VERSION)
+
+
 def get_default_channel(download_options=None):
-    settings = _find_settings_block(download_options)
-    cfg_val = _lookup_setting(settings, "default channel", "channel")
-    if cfg_val:
-        val = str(cfg_val).strip().lower()
-        if any(k in val for k in ("pre", "beta", "alpha", "rc", "nightly")):
-            return "prerelease"
-        return "stable"
-    return "stable"
+    if isinstance(download_options, dict) and download_options:
+        settings = _find_settings_block(download_options)
+        cfg_val = _lookup_setting(settings, "default channel", "channel")
+        if cfg_val:
+            val = str(cfg_val).strip().lower()
+            if any(k in val for k in ("pre", "beta", "alpha", "rc", "nightly")):
+                return "prerelease"
+            return "stable"
+    return "prerelease" if is_installer_prerelease() else "stable"
 
 
 def extract_channels(download_options=None):
@@ -657,7 +743,7 @@ def get_release_for_tag(tag, releases=None):
 
 
 def _looks_like_prerelease_tag(tag):
-    return bool(re.search(r"[-._](pre|alpha|beta|rc|dev)\b", normalize_version_tag(tag)))
+    return bool(re.search(r"[-._](pre(?:release)?|alpha|beta|rc|dev)(?=$|[-._0-9])", normalize_version_tag(tag), re.IGNORECASE))
 
 
 def get_latest_version(channel=None, download_options=None):
@@ -1886,8 +1972,31 @@ def _run_qt_gui(QtModule):
         icon_svg = _get_resource_path(os.path.join("images", "icon", "PyMcLauncher.svg"))
         icon_ico = _get_resource_path(os.path.join("images", "icon", "PyMcLauncher.ico"))
         if os.path.exists(icon_svg):
-            inst_icon.addFile(icon_svg)
-        if os.path.exists(icon_ico):
+            try:
+                qt_pkg = "PyQt6" if qt_ver == 6 else "PyQt5"
+                svg_mod = __import__(f"{qt_pkg}.QtSvg", fromlist=["QSvgRenderer"])
+                gui_mod = __import__(f"{qt_pkg}.QtGui", fromlist=["QPixmap", "QPainter"])
+                renderer = svg_mod.QSvgRenderer(icon_svg)
+                if renderer.isValid():
+                    default_sz = renderer.defaultSize()
+                    vb = renderer.viewBoxF()
+                    src_w = float(default_sz.width()) if default_sz.isValid() and default_sz.width() > 0 else (float(vb.width()) if vb.width() > 0 else 1.0)
+                    src_h = float(default_sz.height()) if default_sz.isValid() and default_sz.height() > 0 else (float(vb.height()) if vb.height() > 0 else 1.0)
+                    for sz in (16, 20, 24, 32, 48, 64, 128, 256):
+                        ratio = min(sz / src_w, sz / src_h)
+                        dw, dh = src_w * ratio, src_h * ratio
+                        pix = gui_mod.QPixmap(sz, sz)
+                        pix.fill(getattr(QtCore.Qt, "GlobalColor", QtCore.Qt).transparent)
+                        p = gui_mod.QPainter(pix)
+                        p.setRenderHint(gui_mod.QPainter.RenderHint.Antialiasing, True)
+                        renderer.render(p, QtCore.QRectF((sz - dw) / 2.0, (sz - dh) / 2.0, dw, dh))
+                        p.end()
+                        inst_icon.addPixmap(pix)
+            except Exception:
+                pass
+            if inst_icon.isNull():
+                inst_icon.addFile(icon_svg)
+        if inst_icon.isNull() and os.path.exists(icon_ico):
             inst_icon.addFile(icon_ico)
         if not inst_icon.isNull():
             app.setWindowIcon(inst_icon)

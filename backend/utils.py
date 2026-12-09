@@ -426,7 +426,7 @@ def _merge_inherited_version_json(child: dict, parent: dict) -> dict:
         p_game = list((p_args or {}).get("game") or [])
         c_game = list((c_args or {}).get("game") or [])
         # Legacy parent (only minecraftArguments) + modern child (arguments.game) fallback
-        if not p_game and isinstance(parent.get("minecraftArguments"), str) and not c_game:
+        if not p_game and isinstance(parent.get("minecraftArguments"), str):
             p_game = parent["minecraftArguments"].split()
         merged["arguments"] = {
             "jvm": p_jvm + c_jvm,
@@ -883,13 +883,23 @@ def delete_version_files(version_id, log_callback=None, progress_callback=None):
                 cfg = load_launcher_config()
                 active_p = _get_effective_profile_name() or cfg.get("active_profile", "Default")
                 prof_entry = (cfg.get("profiles") or {}).get(active_p)
-                if isinstance(prof_entry, dict) and isinstance(prof_entry.get("downloaded_latest_configs"), list):
-                    kept = [
-                        c for c in prof_entry["downloaded_latest_configs"]
-                        if isinstance(c, dict) and str(c.get("resolved_version") or "") != str(version_id)
-                    ]
-                    if len(kept) != len(prof_entry["downloaded_latest_configs"]):
-                        prof_entry["downloaded_latest_configs"] = kept
+                if isinstance(prof_entry, dict):
+                    changed_cfg = False
+                    if isinstance(prof_entry.get("downloaded_latest_configs"), list):
+                        kept = [
+                            c for c in prof_entry["downloaded_latest_configs"]
+                            if isinstance(c, dict) and str(c.get("resolved_version") or "") != str(version_id)
+                        ]
+                        if len(kept) != len(prof_entry["downloaded_latest_configs"]):
+                            prof_entry["downloaded_latest_configs"] = kept
+                            changed_cfg = True
+                    for list_key in ("explicit_versions", "dependency_versions"):
+                        if isinstance(prof_entry.get(list_key), list):
+                            new_l = [v for v in prof_entry[list_key] if str(v) != str(version_id)]
+                            if len(new_l) != len(prof_entry[list_key]):
+                                prof_entry[list_key] = new_l
+                                changed_cfg = True
+                    if changed_cfg:
                         save_launcher_config(cfg)
             except Exception:
                 pass
@@ -3551,7 +3561,9 @@ def get_profile_stats(profile_name: str) -> dict:
 
     rp_cnt = len([p for p in rp_dir.iterdir() if not p.name.startswith(".")]) if rp_dir.exists() else 0
     sp_cnt = len([p for p in sp_dir.iterdir() if not p.name.startswith(".")]) if sp_dir.exists() else 0
-    vers = get_downloaded_versions(profile_name=profile_name)
+    raw_vers = get_downloaded_versions(profile_name=profile_name)
+    hidden_deps = get_hidden_dependency_versions(profile_name=profile_name, downloaded_versions=raw_vers)
+    vers = set(raw_vers) - hidden_deps
 
     ver_cfg = str(dirs.get("versions", "")).replace("\\", "/")
     is_isolated_vers = bool(dirs.get("isolate_versions")) or (ver_cfg and str((base_dir / "versions").resolve()).replace("\\", "/") == str(get_dir("versions", profile_name=profile_name).resolve()).replace("\\", "/"))
@@ -3592,19 +3604,41 @@ def enforce_single_version_for_profile(profile_name: str, keep_version_id: Optio
         installed = sorted(get_downloaded_versions(profile_name=profile_name))
         if keep_version_id is None and installed:
             keep_version_id = installed[-1]
-        to_remove = [vid for vid in installed if vid != keep_version_id]
+        keep_closure = {str(keep_version_id)} if keep_version_id else set()
+        if keep_version_id:
+            keep_closure |= collect_version_parent_ids(str(keep_version_id), profile_name=profile_name)
+        to_remove = [vid for vid in installed if vid not in keep_closure]
         removed: list[str] = []
         for vid in to_remove:
             if delete_version_files(vid):
                 removed.append(vid)
-        if keep_version_id and isinstance(dirs.get("downloaded_latest_configs"), list):
-            kept_cfgs = [
-                c for c in dirs["downloaded_latest_configs"]
-                if isinstance(c, dict) and str(c.get("resolved_version") or "") == str(keep_version_id)
-            ]
-            if len(kept_cfgs) != len(dirs["downloaded_latest_configs"]):
-                dirs["downloaded_latest_configs"] = kept_cfgs
-                save_launcher_config(cfg)
+        if keep_version_id:
+            cfg = load_launcher_config()
+            dirs = (cfg.get("profiles") or {}).get(profile_name, {})
+            if isinstance(dirs, dict):
+                changed_cfg = False
+                if isinstance(dirs.get("downloaded_latest_configs"), list):
+                    kept_cfgs = [
+                        c for c in dirs["downloaded_latest_configs"]
+                        if isinstance(c, dict) and str(c.get("resolved_version") or "") == str(keep_version_id)
+                    ]
+                    if len(kept_cfgs) != len(dirs["downloaded_latest_configs"]):
+                        dirs["downloaded_latest_configs"] = kept_cfgs
+                        changed_cfg = True
+                # Demote any kept parent bases to dependency-only so only 1 user-facing version remains
+                parent_deps = sorted(keep_closure - {str(keep_version_id)})
+                old_deps = [str(v) for v in (dirs.get("dependency_versions") or []) if str(v) in keep_closure and str(v) != str(keep_version_id)]
+                merged_deps = sorted(set(old_deps) | set(parent_deps))
+                if merged_deps != (dirs.get("dependency_versions") or []):
+                    dirs["dependency_versions"] = merged_deps
+                    changed_cfg = True
+                if isinstance(dirs.get("explicit_versions"), list):
+                    kept_exp = [str(v) for v in dirs["explicit_versions"] if str(v) == str(keep_version_id)]
+                    if kept_exp != dirs["explicit_versions"]:
+                        dirs["explicit_versions"] = kept_exp
+                        changed_cfg = True
+                if changed_cfg:
+                    save_launcher_config(cfg)
         return removed
 
 
@@ -3947,8 +3981,160 @@ def record_downloaded_latest_config(
     updated = [dict(x) for x in existing if isinstance(x, dict) and str(x.get("target_id") or "").strip() != target_id]
     updated.insert(0, entry)
     profiles[prof]["downloaded_latest_configs"] = updated
+    # Any dynamic config (including vanilla latest-release/snapshot) supersedes dependency-only status
+    dep_list = profiles[prof].get("dependency_versions")
+    if isinstance(dep_list, list) and rver in dep_list:
+        profiles[prof]["dependency_versions"] = [x for x in dep_list if str(x) != rver]
     save_launcher_config(cfg)
     return target_id
+
+
+def collect_version_parent_ids(version_id: str, profile_name: str = None) -> set[str]:
+    """Return transitive inheritsFrom / jar parent version IDs required on disk for `version_id`."""
+    parents: set[str] = set()
+    if not version_id:
+        return parents
+    search_dirs: list[Path] = []
+    for d_kind in ("versions", "base"):
+        try:
+            p = get_dir(d_kind, profile_name=profile_name)
+            cand = p if d_kind == "versions" else (p / "versions")
+            if cand.exists() and cand not in search_dirs:
+                search_dirs.append(cand)
+        except Exception:
+            pass
+
+    queue = [str(version_id)]
+    visited = {str(version_id)}
+    while queue:
+        cur = queue.pop(0)
+        raw = None
+        for sd in search_dirs:
+            for jp in (sd / cur / f"{cur}.json", sd / f"{cur}.json"):
+                if jp.is_file():
+                    try:
+                        loaded = json.loads(jp.read_text(encoding="utf-8", errors="ignore"))
+                        if isinstance(loaded, dict):
+                            raw = loaded
+                            break
+                    except Exception:
+                        pass
+            if raw is not None:
+                break
+        if not isinstance(raw, dict):
+            continue
+        for key in ("inheritsFrom", "jar"):
+            pval = str(raw.get(key) or "").strip()
+            if pval and pval not in visited:
+                visited.add(pval)
+                parents.add(pval)
+                queue.append(pval)
+    return parents
+
+
+def get_explicit_downloaded_versions(profile_name: str = None) -> set[str]:
+    """Return concrete version IDs explicitly requested by the user for `profile_name`."""
+    cfg = load_launcher_config()
+    prof = profile_name or cfg.get("active_profile", "Default")
+    prof_entry = (cfg.get("profiles") or {}).get(prof)
+    if not isinstance(prof_entry, dict):
+        return set()
+    raw = prof_entry.get("explicit_versions")
+    if not isinstance(raw, list):
+        return set()
+    return {str(v).strip() for v in raw if str(v).strip()}
+
+
+def get_hidden_dependency_versions(profile_name: str = None, downloaded_versions: set = None) -> set[str]:
+    """
+    Return dependency-only base MC version IDs that were auto-downloaded solely to support a mod loader
+    and should NOT appear as separate user-installed Vanilla versions in the UI.
+    """
+    cfg = load_launcher_config()
+    prof = profile_name or cfg.get("active_profile", "Default")
+    prof_entry = (cfg.get("profiles") or {}).get(prof)
+    if not isinstance(prof_entry, dict):
+        return set()
+    dep_raw = prof_entry.get("dependency_versions")
+    if not isinstance(dep_raw, list) or not dep_raw:
+        return set()
+
+    dep_set = {str(v).strip() for v in dep_raw if str(v).strip()}
+    explicit_set = get_explicit_downloaded_versions(profile_name=prof)
+    dl_set = set(downloaded_versions) if downloaded_versions is not None else set(get_downloaded_versions(profile_name=prof))
+    vanilla_dyn = {
+        str(c.get("resolved_version") or "").strip()
+        for c in get_downloaded_latest_configs(profile_name=prof, downloaded_versions=dl_set)
+        if str(c.get("loader_id") or "none").lower() == "none"
+    }
+    return {v for v in dep_set if v in dl_set and v not in explicit_set and v not in vanilla_dyn}
+
+
+def record_downloaded_explicit_version(profile_name: Optional[str], version_id: str) -> None:
+    """Mark `version_id` as an explicitly user-installed concrete version for `profile_name`."""
+    vid = str(version_id or "").strip()
+    if not vid:
+        return
+    cfg = load_launcher_config()
+    prof = profile_name or cfg.get("active_profile", "Default")
+    profiles = cfg.setdefault("profiles", {})
+    if prof not in profiles or not isinstance(profiles.get(prof), dict):
+        profiles[prof] = build_profile_dirs(prof)
+    p_entry = profiles[prof]
+
+    exp = [str(v).strip() for v in (p_entry.get("explicit_versions") or []) if str(v).strip()]
+    if vid not in exp:
+        exp.append(vid)
+    p_entry["explicit_versions"] = exp
+
+    deps = [str(v).strip() for v in (p_entry.get("dependency_versions") or []) if str(v).strip() and str(v).strip() != vid]
+    if "dependency_versions" in p_entry or deps:
+        p_entry["dependency_versions"] = deps
+    save_launcher_config(cfg)
+
+
+def record_downloaded_dependency_version(
+    profile_name: Optional[str],
+    base_mc_version: str,
+    preserve_if_existing: bool = False,
+) -> None:
+    """
+    Record `base_mc_version` as an internal dependency of a mod loader unless the user already
+    explicitly installed it as Vanilla (in which case it remains visible).
+    """
+    vid = str(base_mc_version or "").strip()
+    if not vid:
+        return
+    cfg = load_launcher_config()
+    prof = profile_name or cfg.get("active_profile", "Default")
+    profiles = cfg.setdefault("profiles", {})
+    if prof not in profiles or not isinstance(profiles.get(prof), dict):
+        profiles[prof] = build_profile_dirs(prof)
+    p_entry = profiles[prof]
+
+    exp = [str(v).strip() for v in (p_entry.get("explicit_versions") or []) if str(v).strip()]
+    if vid in exp:
+        return
+    vanilla_dyn = {
+        str(c.get("resolved_version") or "").strip()
+        for c in (p_entry.get("downloaded_latest_configs") or [])
+        if isinstance(c, dict) and str(c.get("loader_id") or "none").lower() == "none"
+    }
+    if vid in vanilla_dyn:
+        return
+
+    deps = [str(v).strip() for v in (p_entry.get("dependency_versions") or []) if str(v).strip()]
+    if preserve_if_existing and vid not in deps:
+        # User already had vanilla `vid` installed before adding this mod loader; promote to explicit
+        exp.append(vid)
+        p_entry["explicit_versions"] = exp
+        save_launcher_config(cfg)
+        return
+
+    if vid not in deps:
+        deps.append(vid)
+        p_entry["dependency_versions"] = deps
+        save_launcher_config(cfg)
 
 
 def needs_first_time_setup() -> bool:

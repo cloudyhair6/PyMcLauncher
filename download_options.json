@@ -114,5 +114,5 @@
         "1.1",
         "1.0"
     ],
-    "Default Channel": "prerelease"
+    "Default Channel": "stable"
 }
